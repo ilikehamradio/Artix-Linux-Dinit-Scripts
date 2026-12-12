@@ -162,6 +162,26 @@ else
   sed -i '/\[PreviewSettings\]/a SkipRemovableDevices=true\nTooltips=false' ~/.config/kdeglobals
 fi
 
+# Dolphin: "Delete" (skip trash) in the right-click menu
+kwriteconfig6 --file kdeglobals --group KDE --key ShowDeleteCommand true
+
+# Dolphin: "Shred (secure delete)" right-click action for files
+# Note: shred can't reliably destroy data on SSDs or copy-on-write filesystems (btrfs/ZFS).
+sudo pacman -S --needed --noconfirm kdialog
+mkdir -p ~/.local/share/kio/servicemenus
+cat > ~/.local/share/kio/servicemenus/shred-secure.desktop << 'EOF'
+[Desktop Entry]
+Type=Service
+MimeType=all/allfiles;
+Actions=shred
+
+[Desktop Action shred]
+Name=Shred (secure delete)
+Icon=edit-delete-shred
+Exec=sh -c 'kdialog --warningcontinuecancel "Shred $# file(s)? This cannot be undone." && shred -u -z -n 3 "$@"' _ %F
+EOF
+chmod +x ~/.local/share/kio/servicemenus/shred-secure.desktop
+
 # Ollama local AI deployment
 # Vulkan plus the iGPU flag. Ollama finds the 780M and skips it unless both are set.
 # User dinit reads ~/.config/dinit.d before /etc/dinit.d/user, so both copies are installed.
