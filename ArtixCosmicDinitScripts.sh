@@ -239,6 +239,27 @@ if ! pacman -Q haul &>/dev/null; then
   rm -rf "$(dirname "$haul_pkg")"
 fi
 
+# Launcher: typing "brave" shows a "Brave Search:" web result above the Brave
+# app. The web plugin merges every config it finds, so a user config can't drop
+# a keyword; instead a user copy of the plugin only takes queries that start
+# with one of its other keywords. Brave Search stays on "bs".
+web_kws=$(grep -oE 'matches: \[[^]]*\]' /usr/lib/pop-launcher/plugins/web/config.ron 2>/dev/null \
+  | grep -oE '"[^"]+"' | tr -d '"' | grep -vx brave | paste -sd'|')
+if [[ -n $web_kws ]]; then
+  mkdir -p ~/.local/share/pop-launcher/plugins/web
+  ln -sfn /usr/lib/pop-launcher/plugins/web/web ~/.local/share/pop-launcher/plugins/web/web
+  put_file ~/.local/share/pop-launcher/plugins/web/plugin.ron <<EOF
+(
+    name: "Web search",
+    description: "Syntax: { ddg | google | ... } <keywords>\nExample: ddg how to install Pop!_OS",
+    query: (help: "ddg ", priority: High, regex: "^($web_kws)( |\$)"),
+    bin: (path: "web"),
+    icon: Name("system-search"),
+    history: true,
+)
+EOF
+fi
+
 #alias for gearlever
 grep -q "alias gearlever=" ~/.bashrc 2>/dev/null || echo "alias gearlever='flatpak run it.mijorus.gearlever'" >> ~/.bashrc
 source ~/.bashrc
