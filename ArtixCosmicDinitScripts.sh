@@ -498,6 +498,26 @@ grep -q "DBUS_SESSION_BUS_ADDRESS" ~/.xprofile 2>/dev/null || echo 'export DBUS_
 #brave origin
 paru -S --needed --noconfirm brave-origin-bin
 
+# Dock: swap COSMIC's default Firefox pin for the system's default browser.
+# Uses the default from xdg-settings, else the first installed of the browsers
+# this script installs. A dock that no longer pins Firefox is left alone.
+browser=$(xdg-settings get default-web-browser 2>/dev/null)
+if [[ -z $browser ]]; then
+  for b in brave-origin.desktop com.brave.Browser.desktop; do
+    for d in /usr/share/applications /var/lib/flatpak/exports/share/applications; do
+      [[ -f $d/$b ]] && { browser=$b; break 2; }
+    done
+  done
+  [[ -n $browser ]] && xdg-settings set default-web-browser "$browser"
+fi
+browser=${browser%.desktop}
+fav=~/.config/cosmic/com.system76.CosmicAppList/v1/favorites
+if [[ -n $browser && $browser != firefox ]]; then
+  mkdir -p "$(dirname "$fav")"
+  [[ -f $fav ]] || cp /usr/share/cosmic/com.system76.CosmicAppList/v1/favorites "$fav"
+  sed -i "s/\"firefox\"/\"$browser\"/" "$fav"
+fi
+
 #hard limits for gaming
 sudo grep -q "^$USER[[:space:]]\+hard[[:space:]]\+nofile[[:space:]]\+524288$" /etc/security/limits.conf || echo "$USER hard nofile 524288" | sudo tee -a /etc/security/limits.conf >/dev/null
 
