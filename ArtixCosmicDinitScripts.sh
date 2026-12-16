@@ -33,6 +33,42 @@ sudo rm -f /etc/dinit.d/boot.d/sddm
 sudo ln -sfn ../greetd /etc/dinit.d/boot.d/greetd
 sudo ln -sfn ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
 
+# Unlock gnome-keyring at login so apps like Nextcloud, Brave and gh stay
+# signed in after a reboot. Without systemd nothing starts or unlocks the
+# keyring under COSMIC: it starts locked the first time an app asks for a
+# secret, and the app treats that as being signed out. greetd runs PAM under
+# the service named in its config (cosmic-greeter uses "login"), and
+# pam_gnome_keyring unlocks the keyring named "login" with your login password.
+sudo pacman -S --needed --noconfirm seahorse
+greetd_pam=$(sed -n 's/^[[:space:]]*service[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /etc/greetd/config.toml | head -1)
+greetd_pam=/etc/pam.d/${greetd_pam:-greetd}
+if [[ -f $greetd_pam ]] && ! grep -q pam_gnome_keyring "$greetd_pam"; then
+  sudo cp "$greetd_pam" "$greetd_pam.bak"
+  awk '
+    { line[NR] = $0 }
+    $1 == "auth"     { a = NR }
+    $1 == "session"  { s = NR }
+    $1 == "password" { p = NR }
+    END {
+      for (i = 1; i <= NR; i++) {
+        print line[i]
+        if (i == a) print "auth       optional     pam_gnome_keyring.so"
+        if (i == s) print "session    optional     pam_gnome_keyring.so auto_start"
+        if (i == p) print "password   optional     pam_gnome_keyring.so"
+      }
+      if (!p) print "password   optional     pam_gnome_keyring.so"
+    }' "$greetd_pam.bak" | sudo tee "$greetd_pam" >/dev/null
+fi
+# A keyring made before this fix (e.g. "Default_Keyring") won't be unlocked by
+# PAM. Rename it to "login" and give it your login password in Seahorse.
+if [[ -d ~/.local/share/keyrings && ! -f ~/.local/share/keyrings/login.keyring ]] \
+   && compgen -G ~/.local/share/keyrings/'*.keyring' >/dev/null; then
+  echo "NOTE: existing keyring is not named 'login'. Close apps using it, then:"
+  echo "  pkill -x gnome-keyring-d; cd ~/.local/share/keyrings"
+  echo "  mv <Name>.keyring login.keyring; printf login > default"
+  echo "  then in Seahorse set its password to your login password."
+fi
+
 # Flatpak Framework
 sudo pacman -S --needed --noconfirm flatpak
 sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
