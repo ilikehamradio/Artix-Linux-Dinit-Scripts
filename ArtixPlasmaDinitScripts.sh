@@ -1,5 +1,14 @@
 sudo pacman -Syyu --noconfirm
 
+# SDDM display manager, started at boot
+# Install explicitly instead of relying on the ISO, and take over from greetd if
+# the COSMIC script was run before (only one display manager can own the VT).
+# sddm-dinit conflicts with greetd-dinit, and --noconfirm would refuse to swap them.
+sudo rm -f /etc/dinit.d/boot.d/greetd /etc/dinit.d/boot.d/cosmic-greeter-daemon
+pacman -Q greetd-dinit &>/dev/null && sudo pacman -Rdd --noconfirm greetd-dinit
+sudo pacman -S --needed --noconfirm sddm sddm-dinit
+[[ -e /etc/dinit.d/boot.d/sddm ]] || sudo dinitctl enable sddm
+
 # Flatpak Framework
 sudo pacman -S --needed --noconfirm flatpak
 sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo

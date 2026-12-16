@@ -14,7 +14,15 @@ sudo pacman -S --needed --noconfirm cosmic cosmic-session gnome-keyring
 [[ -d ~/.config.pre-cosmic ]] || cp -a ~/.config ~/.config.pre-cosmic
 
 # greetd + cosmic-greeter on VT 7
-sudo pacman -S --needed --noconfirm greetd-dinit
+# greetd-dinit conflicts with sddm-dinit (both provide init-displaymanager), and
+# --noconfirm answers "no" to removing it, so the install silently fails and the
+# machine boots with no display manager. Remove sddm-dinit first.
+pacman -Q sddm-dinit &>/dev/null && sudo pacman -Rdd --noconfirm sddm-dinit
+sudo pacman -S --needed --noconfirm greetd greetd-dinit cosmic-greeter
+if [[ ! -f /etc/dinit.d/greetd ]]; then
+  echo "ERROR: greetd-dinit did not install; leaving the current display manager alone." >&2
+  exit 1
+fi
 if ! grep -q 'cosmic-greeter-start' /etc/greetd/config.toml 2>/dev/null; then
   [[ -f /etc/greetd/config.toml ]] && sudo cp /etc/greetd/config.toml /etc/greetd/config.toml.bak
   sudo cp /etc/greetd/cosmic-greeter.toml /etc/greetd/config.toml
@@ -482,33 +490,61 @@ else
     printf '%s\n' kwallet artix-plasma-splash artix-sddm-theme kaccounts-providers kaccounts-integration \
       kio-gdrive kdialog kdoctools kwayland-integration sddm sddm-dinit powerdevil print-manager \
       spectacle partitionmanager transmission-qt; } | sort -u | while read -r p; do pacman -Q "$p" &>/dev/null && echo "$p"; done )
-  [[ -n "$kde_pkgs" ]] && { sudo pacman -Rns --noconfirm $kde_pkgs || echo "warning: KDE package removal failed; check pacman output above" >&2; }
+  # -c (cascade): KDE libraries outside these lists (kio, libkgapi, pimcommon,
+  # purpose...) depend on kwallet/plasma-activities/kaccounts, and without it
+  # pacman refuses the whole transaction and nothing is removed.
+  kde_ok=1
+  if [[ -n "$kde_pkgs" ]] && ! sudo pacman -Rnsc --noconfirm $kde_pkgs; then
+    kde_ok=0
+    echo "warning: KDE package removal failed; check pacman output above" >&2
+  fi
 
   qt_pkgs=$(for p in accounts-qml-module plasma-wayland-protocols qt6-sensors qt5-quickcontrols artix-qt-presets qt6gtk2; do pacman -Q "$p" &>/dev/null && echo "$p"; done)
   [[ -n "$qt_pkgs" ]] && { sudo pacman -Rns --noconfirm $qt_pkgs || echo "warning: leftover Qt package removal failed" >&2; }
 
+  # Dependencies nothing needs any more (repeat: removing one can orphan another)
+  for _ in 1 2 3; do
+    orphans=$(pacman -Qdtq) || break
+    sudo pacman -Rns --noconfirm $orphans || break
+  done
+
   # GTK torrent client in place of the Qt one
   sudo pacman -S --needed --noconfirm transmission-gtk
 
-  # Leftover KDE config, data and cache (~/.config.pre-cosmic still has the config)
+  # Leftover KDE config, data and cache (~/.config.pre-cosmic still has the config).
+  # Skipped if the packages are still there, so a failed removal doesn't leave KDE
+  # installed but with its config (and KWallet data) wiped.
+  if [[ $kde_ok -eq 0 ]]; then
+    kde_removed=2
+  else
   (cd ~/.config && rm -rf arkrc baloofileinformationrc baloofilerc dolphinrc gwenviewrc kactivitymanagerdrc \
     kactivitymanagerd-statsrc kate kate-externaltoolspluginrc katerc kateschemarc katevirc kcminputrc \
     kconf_updaterc kded5rc kdedefaults kdeglobals kglobalshortcutsrc kiorc konsolerc konsolesshconfig \
     konversationrc kservicemenurc ksmserverrc ktimezonedrc ktrashrc kwalletrc kwinoutputconfig.json kwinrc \
     kwinrulesrc kwriterc okularpartrc okularrc plasma-localerc plasmanotifyrc \
     plasma-org.kde.plasma.desktop-appletsrc plasmaparc plasmashellrc plasma-welcomerc plasma-workspace \
-    powermanagementprofilesrc spectaclerc Trolltech.conf xdg-desktop-portal-kderc)
+    powermanagementprofilesrc spectaclerc Trolltech.conf xdg-desktop-portal-kderc \
+    akonadi akonadi_*rc akonadi-firstrunrc bluedevilglobalrc emaildefaults kalendaracrc katemetainfos KDE \
+    kdeglobals.bak* kmail2rc kmailsearchindexingrc korganizerrc krdcrc okular-generator-popplerrc plasma-nm \
+    powerdevil.notifyrc powerdevilrc qt5ct session gtkrc gtkrc-2.0 xsettingsd)
   (cd ~/.local/share && rm -rf baloo dolphin gwenview kactivitymanagerd kate kded6 kio klipper knewstuff3 \
-    konsole krunnerstaterc kwalletd okular plasma plasma-systemmonitor sddm)
+    konsole krunnerstaterc kwalletd okular plasma plasma-systemmonitor sddm \
+    akonadi akonadi_* ark color-schemes contacts kmail2 krdc kscreen kwin kwrite local-mail \
+    user-places.xbel.bak user-places.xbel.tbcache)
+  rm -rf ~/.cache/{akonadi_*,kcmshell6,KDE,kmail2,org.kde.*,plasma.emojier,qtshadercache-*} \
+    ~/.gtkrc-2.0 ~/.gtkrc-2.0-kde4 ~/.kde ~/.kde4
   rm -rf ~/.cache/{kpackage-knshandler,krunner,kscreenlocker_greet,kscreen_osd_service,ksmserver-logout-greeter,ksplash,ksvg-elements,kwin,kwinsession.kcache,plasmashell,plasma-systemmonitor,plasma_theme_default.kcache,plasma_theme_oxygen.kcache} ~/.cache/ksycoca6_*
   rm -f ~/kscreenlocker-*-patched.pkg.tar.zst
   sudo rm -f /etc/pam.d/kde
   kde_removed=1
+  fi
 fi
 
 echo -e "\n--- Installation & Configuration Complete ---"
 if [[ "$kde_removed" -eq 0 ]]; then
   echo "Reboot now. You'll land on the COSMIC greeter. Log in and run this script again to remove KDE."
+elif [[ "$kde_removed" -eq 2 ]]; then
+  echo "KDE packages could not be removed (see pacman errors above); KDE config was left alone. Fix and run this script again."
 else
   echo -e "Note: If the kernel was updated during this process, please reboot.\nOtherwise, just log out and back in to refresh your group permissions."
 fi
