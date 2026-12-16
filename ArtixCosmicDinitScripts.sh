@@ -117,7 +117,8 @@ mime_default() {
 sudo pacman -Syu --noconfirm
 
 # COSMIC desktop (from Artix's galaxy repo, no Arch repos needed)
-pkg_install cosmic cosmic-session gnome-keyring
+# The whole cosmic group except cosmic-store: Haul replaces it (see below)
+pkg_install $(pacman -Sgq cosmic | grep -vx cosmic-store) cosmic-session gnome-keyring
 
 # Back up ~/.config once before COSMIC writes its own settings
 [[ -d ~/.config.pre-cosmic ]] || cp -a ~/.config ~/.config.pre-cosmic
@@ -215,6 +216,28 @@ flatpak_install com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.cod
 
 # Development SDKs and Native Tools
 pkg_install rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 aspnet-targeting-pack jdk-openjdk libreoffice-fresh system-config-printer traceroute gparted ntfs-3g unzip sshpass vlc vlc-plugins-extra evince file-roller 7zip unrar
+
+# Haul replaces COSMIC Store: it handles pacman, AUR, Flatpak and AppImages
+# (COSMIC Store only does Flatpak here, since there's no PackageKit)
+pacman -Q cosmic-store &>/dev/null && sudo pacman -Rs --noconfirm cosmic-store
+
+# Haul: prebuilt package from its continuous release, checked against the
+# SHA-256 GitHub publishes. Installed once; after that Haul updates itself.
+if ! pacman -Q haul &>/dev/null; then
+  pkg_install curl jq
+  haul_asset=$(curl -fsSL https://api.github.com/repos/ilikehamradio/haul/releases/tags/continuous \
+    | jq -r '.assets[] | select(.name | endswith("-x86_64.pkg.tar.zst")) | "\(.browser_download_url) \(.digest)"' | head -1)
+  haul_url=${haul_asset%% *}
+  haul_sha=${haul_asset##* sha256:}
+  haul_pkg=$(mktemp -d)/${haul_url##*/}
+  if [[ -n $haul_url ]] && curl -fsSL -o "$haul_pkg" "$haul_url" \
+      && echo "$haul_sha  $haul_pkg" | sha256sum -c --quiet -; then
+    sudo pacman -U --needed --noconfirm "$haul_pkg"
+  else
+    echo "warning: could not download or verify Haul; skipped" >&2
+  fi
+  rm -rf "$(dirname "$haul_pkg")"
+fi
 
 #alias for gearlever
 grep -q "alias gearlever=" ~/.bashrc 2>/dev/null || echo "alias gearlever='flatpak run it.mijorus.gearlever'" >> ~/.bashrc
