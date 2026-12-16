@@ -190,6 +190,20 @@ EOF
 # leftover link makes dinit warn at every boot
 [[ -L /etc/dinit.d/boot.d/dinit-user-spawn && ! -e /etc/dinit.d/boot.d/dinit-user-spawn ]] && sudo rm -f /etc/dinit.d/boot.d/dinit-user-spawn
 
+# Num Lock on at boot. cosmic-comp defaults to off. The system-wide default
+# covers the login screen (the greeter runs its own cosmic-comp) and new users;
+# the per-user file is only written if Settings hasn't already saved a choice.
+put_file --sudo --keep /usr/share/cosmic/com.system76.CosmicComp/v1/keyboard_config <<'EOF'
+(
+    numlock_state: BootOn,
+)
+EOF
+put_file --keep ~/.config/cosmic/com.system76.CosmicComp/v1/keyboard_config <<'EOF'
+(
+    numlock_state: BootOn,
+)
+EOF
+
 # Password prompts (pkexec, Haul's updates): cosmic-osd is COSMIC's polkit
 # agent. It reaches polkit's helper through a systemd socket, or else runs
 # /usr/libexec/polkit-agent-helper-1. Artix has no systemd and keeps the helper
@@ -576,19 +590,34 @@ pkg_install base-devel git just jq curl \
   # Fix the current session's activation environment too (no-op outside a session)
   dbus-update-activation-environment XDG_CURRENT_DESKTOP=COSMIC XDG_SESSION_DESKTOP=COSMIC \
     XDG_SESSION_TYPE=wayland 2>/dev/null || true
-) || echo "warning: SnapPea build/install failed; check output above" >&2
+)
+(( $? == 0 )) || echo "warning: SnapPea build/install failed; check output above" >&2
 fi
 
-# Battery applet shows a keyboard backlight slider reading "NaN%" on laptops
-# with no kernel kbd_backlight LED (e.g. Acer Nitro: acer_wmi doesn't expose
-# one). UPower reports max brightness 0 and the applet divides by it. Fixed
-# upstream in pop-os/cosmic-applets#1640 (a4459afc), after epoch-1.12.0.
-# Rebuild the installed version as a pacman package with that fix. Only runs
-# on machines without a keyboard backlight; skipped once the repo version
-# already has the fix or our patched build is installed. A repo update to an
+# cosmic-applets fixes. Rebuilds the installed version as a pacman package
+# with whichever of these the repo version still lacks. A repo update to an
 # unpatched version replaces it; re-run the script to patch again.
+#
+# 1. Battery applet shows a keyboard backlight slider reading "NaN%" on laptops
+#    with no kernel kbd_backlight LED (e.g. Acer Nitro: acer_wmi doesn't expose
+#    one). UPower reports max brightness 0 and the applet divides by it. Fixed
+#    upstream in pop-os/cosmic-applets#1640 (a4459afc), after epoch-1.12.0.
+#    Wanted on machines without a keyboard backlight; harmless on the rest.
+# 2. Network applet can't answer a VPN's MFA prompt (OpenVPN "type p for a
+#    push or enter your one-time code"): the box has no label and keeps coming
+#    back. NetworkManager's hints for it are "x-vpn-message:<text>" and
+#    "x-dynamic-challenge[-echo]:<secret name>"; the applet replied using the
+#    whole hint as the secret's name, so the plugin never got an answer.
+#    The fix also asks in a dialog of its own (zenity) instead of a box inside
+#    the applet; without zenity it falls back to that box.
+applets_need=
+# Our build with the VPN fix has this string in the binary
+grep -aq 'x-dynamic-challenge-echo:' /usr/bin/cosmic-applets 2>/dev/null || applets_need=vpn
 if ! compgen -G '/sys/class/leds/*kbd_backlight*' >/dev/null &&
    ! pacman -Qi cosmic-applets | grep -q '^Validated By *: None'; then
+  applets_need=kbd
+fi
+if [[ -n $applets_need ]]; then
 (
   set -e
   ver=$(pacman -Q cosmic-applets | awk '{print $2}')   # e.g. 1:1.12.0-1
@@ -596,17 +625,206 @@ if ! compgen -G '/sys/class/leds/*kbd_backlight*' >/dev/null &&
   tag=epoch-$pkgver
   build=$(mktemp -d)
   trap 'rm -rf "$build"' EXIT
+  cat > "$build/cosmic-applets-vpn-challenge.patch" <<'EOF'
+diff --git a/cosmic-applet-network/src/app.rs b/cosmic-applet-network/src/app.rs
+index e9f3f38..2ada5b5 100644
+--- a/cosmic-applet-network/src/app.rs
++++ b/cosmic-applet-network/src/app.rs
+@@ -312,7 +312,13 @@ pub enum NmAgentEvent {
+ pub enum AgentSetting {
+     WifiPsk { ssid: String },
+     WifiEap,
+-    Vpn { secret_keys: Vec<String> },
++    Vpn {
++        secret_keys: Vec<String>,
++        /// Text the VPN plugin wants shown with the prompt (e.g. an MFA challenge)
++        message: Option<String>,
++        /// The answer is not secret and may be shown while typing
++        echo: bool,
++    },
+     Other,
+ }
+ 
+@@ -997,13 +1003,42 @@ fn secret_agent_task(
+     }))
+ }
+ 
++/// Splits NetworkManager's VPN hints into the secret names to reply with, the
++/// plugin's message, and whether the answer may be echoed. Besides plain
++/// secret names (`password`), plugins send `x-vpn-message:<text>` and, for an
++/// MFA challenge, `x-dynamic-challenge[-echo]:<secret name>`. Replying under
++/// the raw hint makes the plugin ask again forever.
++fn parse_vpn_hints(hints: &[String]) -> (Vec<String>, Option<String>, bool) {
++    let mut keys = Vec::new();
++    let mut message = None;
++    let mut echo = false;
++    for hint in hints {
++        if let Some(text) = hint.strip_prefix("x-vpn-message:") {
++            message = Some(text.to_owned());
++        } else if let Some(key) = hint.strip_prefix("x-dynamic-challenge-echo:") {
++            keys.push(key.to_owned());
++            echo = true;
++        } else if let Some(key) = hint.strip_prefix("x-dynamic-challenge:") {
++            keys.push(key.to_owned());
++        } else {
++            keys.push(hint.clone());
++        }
++    }
++    (keys, message, echo)
++}
++
+ fn secret_request_to_event(req: SecretRequest) -> NmAgentEvent {
+     let setting = match req.setting {
+         SecretSetting::WifiPsk { ssid } => AgentSetting::WifiPsk { ssid },
+         SecretSetting::WifiEap { .. } => AgentSetting::WifiEap,
+-        SecretSetting::Vpn { .. } => AgentSetting::Vpn {
+-            secret_keys: req.hints.clone(),
+-        },
++        SecretSetting::Vpn { .. } => {
++            let (secret_keys, message, echo) = parse_vpn_hints(&req.hints);
++            AgentSetting::Vpn {
++                secret_keys,
++                message,
++                echo,
++            }
++        }
+         _ => AgentSetting::Other,
+     };
+ 
+@@ -1027,6 +1062,38 @@ fn release_responder(responder: SecretResponderHandle) -> Task<cosmic::Action<Me
+     })
+ }
+ 
++/// How the standalone VPN prompt dialog ended.
++#[derive(Debug, Clone, Copy)]
++pub enum VpnDialogResult {
++    /// The request carries the answer in `password`
++    Answered,
++    Cancelled,
++    /// No dialog could be shown: prompt inline in the applet instead
++    Unavailable,
++}
++
++/// Asks for a VPN secret (password or MFA answer) in a `zenity` dialog.
++async fn vpn_prompt_dialog(mut request: RequestedVpn) -> Message {
++    let mut cmd = std::process::Command::new("zenity");
++    cmd.args(["--entry", "--title", "VPN", "--timeout", "180", "--text"])
++        .arg(request.description.as_deref().unwrap_or("VPN"));
++    if request.password_hidden {
++        cmd.arg("--hide-text");
++    }
++    let result = match tokio::task::spawn_blocking(move || cmd.output()).await {
++        Ok(Ok(output)) if output.status.success() => {
++            let answer = String::from_utf8_lossy(&output.stdout);
++            request.password = SecureString::from(answer.trim_end_matches('\n').to_owned());
++            VpnDialogResult::Answered
++        }
++        // Closed, cancelled or timed out
++        Ok(Ok(_)) => VpnDialogResult::Cancelled,
++        // zenity is missing or could not start
++        _ => VpnDialogResult::Unavailable,
++    };
++    Message::VpnDialog(request, result)
++}
++
+ #[derive(Debug, Clone)]
+ pub(crate) enum Message {
+     TogglePopup,
+@@ -1080,6 +1147,8 @@ pub(crate) enum Message {
+     Refresh,
+     ToggleVPNPasswordVisibility,
+     ConnectVPNWithPassword,
++    /// The answer from the VPN prompt dialog
++    VpnDialog(RequestedVpn, VpnDialogResult),
+     VPNPasswordUpdate(SecureString),
+     CancelVPNConnection,
+     /// Selects a device to display connections from
+@@ -1504,7 +1573,7 @@ impl cosmic::Application for CosmicNetworkApplet {
+                         .known_vpns
+                         .contains_key(connection_uuid.as_str());
+ 
+-                    let mut consumed = false;
++                    let consumed = false;
+ 
+                     if let Some(state) = self.new_connection.as_mut() {
+                         match state {
+@@ -1536,19 +1605,30 @@ impl cosmic::Application for CosmicNetworkApplet {
+                             }
+                         }
+                     } else if known_vpn {
+-                        let secret_keys = match &setting {
+-                            AgentSetting::Vpn { secret_keys } => secret_keys.clone(),
+-                            _ => Vec::new(),
++                        let (secret_keys, message, echo) = match &setting {
++                            AgentSetting::Vpn {
++                                secret_keys,
++                                message,
++                                echo,
++                            } => (secret_keys.clone(), message.clone(), *echo),
++                            _ => (Vec::new(), None, false),
+                         };
+-                        self.nm_state.requested_vpn = Some(RequestedVpn {
++                        // Show the plugin's message (the MFA challenge) under the name
++                        let description = match (description, message) {
++                            (Some(name), Some(message)) => Some(format!("{name}\n{message}")),
++                            (name, message) => name.or(message),
++                        };
++                        let request = RequestedVpn {
+                             uuid: connection_uuid.into(),
+                             description,
+                             password: SecureString::from(String::new()),
+-                            password_hidden: true,
++                            password_hidden: !echo,
+                             responder: responder.clone(),
+                             secret_keys,
+-                        });
+-                        consumed = true;
++                        };
++                        // Ask in a dialog of its own, so the prompt shows without
++                        // the applet being open
++                        return Task::future(vpn_prompt_dialog(request)).map(cosmic::Action::App);
+                     }
+ 
+                     // The applet's Wi-Fi flow re-issues the password through
+@@ -1610,6 +1690,18 @@ impl cosmic::Application for CosmicNetworkApplet {
+                     requested_vpn.password = secure_string;
+                 }
+             }
++            Message::VpnDialog(request, result) => {
++                self.nm_state.requested_vpn = Some(request);
++                match result {
++                    VpnDialogResult::Answered => {
++                        return self.update(Message::ConnectVPNWithPassword);
++                    }
++                    VpnDialogResult::Cancelled => {
++                        return self.update(Message::CancelVPNConnection);
++                    }
++                    VpnDialogResult::Unavailable => {}
++                }
++            }
+             Message::CancelVPNConnection => {
+                 if let Some(req) = self.nm_state.requested_vpn.take() {
+                     return Task::future(async move {
+EOF
   git clone --quiet --depth 1 --branch "$tag" https://github.com/pop-os/cosmic-applets.git "$build/check"
-  if grep -q 'max_kbd_brightness.filter(|&max| max > 0)' "$build/check/cosmic-applet-battery/src/app.rs"; then
-    echo "cosmic-applets $tag already hides the empty keyboard backlight slider"
+  kbd_fix=1 vpn_fix=1
+  grep -q 'max_kbd_brightness.filter(|&max| max > 0)' "$build/check/cosmic-applet-battery/src/app.rs" && kbd_fix=0
+  if grep -q 'x-dynamic-challenge' "$build/check/cosmic-applet-network/src/app.rs"; then
+    vpn_fix=0
+  elif ! git -C "$build/check" apply --check "$build/cosmic-applets-vpn-challenge.patch" 2>/dev/null; then
+    echo "warning: cosmic-applets VPN MFA prompt fix doesn't apply to $tag; skipped" >&2
+    vpn_fix=0
+  fi
+  if (( !vpn_fix )) && { (( !kbd_fix )) || [[ $applets_need != kbd ]]; }; then
+    echo "cosmic-applets $tag needs no rebuild"
     exit 0
   fi
   pkg_install base-devel git just rustup clang mold
+  pkg_install zenity   # the VPN prompt dialog
   # Keep the repo package's runtime deps (Artix: libelogind, not systemd-libs)
   deps=$(LC_ALL=C pacman -Qi cosmic-applets | sed -n 's/^Depends On *: //p')
 
-  # Same as Arch's PKGBUILD, plus the fix in prepare(). The upstream diff
-  # doesn't apply to 1.12.0 (older nested if), so sed it: works on both forms.
+  # Same as Arch's PKGBUILD, plus the fixes in prepare()
   cat > "$build/PKGBUILD" <<EOF
 pkgname=cosmic-applets
 pkgver=$pkgver
@@ -619,21 +837,31 @@ license=(GPL-3.0-only)
 groups=(cosmic)
 depends=($deps)
 makedepends=(cargo clang git just mold)
-source=(git+https://github.com/pop-os/cosmic-applets.git#tag=$tag)
-b2sums=(SKIP)
+source=(git+https://github.com/pop-os/cosmic-applets.git#tag=$tag
+        cosmic-applets-vpn-challenge.patch)
+b2sums=(SKIP SKIP)
+_kbd_fix=$kbd_fix
+_vpn_fix=$vpn_fix
 EOF
   cat >> "$build/PKGBUILD" <<'EOF'
 
 prepare() {
   cd cosmic-applets
-  local app=cosmic-applet-battery/src/app.rs
-  # Hide the slider, and don't pick the keyboard icon, when max brightness is 0
-  sed -i \
-    -e 's/\(if let Some(max_kbd_brightness) = self\.max_kbd_brightness\)\( {\)\{0,1\}$/\1.filter(|\&max| max > 0)\2/' \
-    -e 's/} else if self\.kbd_brightness\.is_some() {$/} else if self.kbd_brightness.is_some() \&\& self.max_kbd_brightness.is_some_and(|max| max > 0) {/' \
-    "$app"
-  grep -q 'max_kbd_brightness.filter(|&max| max > 0)' "$app"
-  grep -q 'is_some_and(|max| max > 0)' "$app"
+  if (( _kbd_fix )); then
+    local app=cosmic-applet-battery/src/app.rs
+    # Hide the slider, and don't pick the keyboard icon, when max brightness is 0.
+    # The upstream diff doesn't apply to 1.12.0 (older nested if), so sed it:
+    # works on both forms.
+    sed -i \
+      -e 's/\(if let Some(max_kbd_brightness) = self\.max_kbd_brightness\)\( {\)\{0,1\}$/\1.filter(|\&max| max > 0)\2/' \
+      -e 's/} else if self\.kbd_brightness\.is_some() {$/} else if self.kbd_brightness.is_some() \&\& self.max_kbd_brightness.is_some_and(|max| max > 0) {/' \
+      "$app"
+    grep -q 'max_kbd_brightness.filter(|&max| max > 0)' "$app"
+    grep -q 'is_some_and(|max| max > 0)' "$app"
+  fi
+  if (( _vpn_fix )); then
+    patch -Np1 -i ../cosmic-applets-vpn-challenge.patch
+  fi
   cargo fetch --locked
   sed 's/lto = "fat"/lto = "thin"/' -i Cargo.toml
 }
@@ -651,11 +879,13 @@ package() {
 EOF
   cd "$build"
   makepkg -s --noconfirm
-  sudo pacman -U --noconfirm "$build"/cosmic-applets-*.pkg.tar.*
-  # Restart the panel applets so the fix shows without logging out
+  sudo pacman -U --noconfirm "$build"/cosmic-applets-[0-9]*.pkg.tar.*
+  # Restart the panel applets so the fixes show without logging out
   # The panel starts them as plain "cosmic-applet-*" (no path); it respawns them
   pkill '^cosmic-applet-' 2>/dev/null || true
-) || echo "warning: cosmic-applets keyboard backlight fix failed; check output above" >&2
+)
+# Checked on its own line: "( ... ) || ..." would switch off set -e inside
+(( $? == 0 )) || echo "warning: cosmic-applets fixes failed; check output above" >&2
 fi
 
 # Login screen ignores Enter (and Backspace) with two or more monitors: the
@@ -839,7 +1069,8 @@ EOF
   makepkg -s --noconfirm
   sudo pacman -U --noconfirm "$build"/cosmic-greeter-[0-9]*.pkg.tar.*
   echo "cosmic-greeter Enter key fix installed; it takes effect at the next login screen"
-) || echo "warning: cosmic-greeter Enter key fix failed; check output above" >&2
+)
+(( $? == 0 )) || echo "warning: cosmic-greeter Enter key fix failed; check output above" >&2
 fi
 
 # Paru AUR Helper Installation
