@@ -1,0 +1,418 @@
+# COSMIC version of ArtixPlasmaDinitScripts.sh
+# Start from the Artix Plasma (or base) dinit ISO. This installs COSMIC, swaps
+# SDDM for greetd + cosmic-greeter, then removes KDE/Plasma.
+# KDE removal is skipped while you're still logged into Plasma (pulling Plasma
+# out from under a running session can kill the terminal mid-pacman). Reboot,
+# log into COSMIC, and run this script again to finish. Re-running is safe.
+
+sudo pacman -Syyu --noconfirm
+
+# COSMIC desktop (from Artix's galaxy repo, no Arch repos needed)
+sudo pacman -S --needed --noconfirm cosmic cosmic-session gnome-keyring
+
+# Back up ~/.config once before COSMIC writes its own settings
+[[ -d ~/.config.pre-cosmic ]] || cp -a ~/.config ~/.config.pre-cosmic
+
+# greetd + cosmic-greeter on VT 7
+sudo pacman -S --needed --noconfirm greetd-dinit
+if ! grep -q 'cosmic-greeter-start' /etc/greetd/config.toml 2>/dev/null; then
+  [[ -f /etc/greetd/config.toml ]] && sudo cp /etc/greetd/config.toml /etc/greetd/config.toml.bak
+  sudo cp /etc/greetd/cosmic-greeter.toml /etc/greetd/config.toml
+fi
+sudo sed -i 's/^vt = .*/vt = 7/' /etc/greetd/config.toml
+
+# COSMIC's login helper has no dinit service, so add one
+sudo tee /etc/dinit.d/cosmic-greeter-daemon >/dev/null <<'EOF'
+type = process
+command = /usr/bin/cosmic-greeter-daemon
+depends-on = dbus
+EOF
+
+# Swap SDDM for greetd at boot (takes effect on reboot)
+sudo rm -f /etc/dinit.d/boot.d/sddm
+sudo ln -sfn ../greetd /etc/dinit.d/boot.d/greetd
+sudo ln -sfn ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
+
+# Flatpak Framework
+sudo pacman -S --needed --noconfirm flatpak
+sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+# COSMIC Store applets/extras
+flatpak remote-add --if-not-exists --user cosmic https://apt.pop-os.org/cosmic/cosmic.flatpakrepo
+
+# Install Flatpaks
+sudo flatpak install -y com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.codium io.github.seadve.Kooha com.etlegacy.ETLegacy com.brave.Browser com.github.unrud.VideoDownloader it.mijorus.gearlever com.github.tchx84.Flatseal io.dbeaver.DBeaverCommunity com.spotify.Client com.slack.Slack com.nextcloud.desktopclient.nextcloud com.valvesoftware.Steam net.lutris.Lutris org.signal.Signal
+
+# Development SDKs and Native Tools
+sudo pacman -S --needed --noconfirm rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 aspnet-targeting-pack jdk-openjdk libreoffice-fresh system-config-printer traceroute gparted ntfs-3g unzip sshpass vlc vlc-plugins-extra
+
+#alias for gearlever
+grep -q "alias gearlever=" ~/.bashrc 2>/dev/null || echo "alias gearlever='flatpak run it.mijorus.gearlever'" >> ~/.bashrc
+source ~/.bashrc
+
+# Set default Rust / Cargo
+rustup default stable
+
+# Power profile daemon
+sudo pacman -Syu --needed --noconfirm tlp power-profiles-daemon power-profiles-daemon-dinit
+
+# Enable power profile daemon
+sudo dinitctl enable power-profiles-daemon
+
+# UFW Firewall
+sudo pacman -S --needed --noconfirm ufw ufw-dinit
+sudo dinitctl enable ufw
+
+# Remove wacomtablet safely
+sudo pacman -R --noconfirm wacomtablet 2>/dev/null || true
+
+# OpenVPN support
+sudo pacman -S --needed --noconfirm networkmanager-openvpn
+
+# Brave (Flathub explicit sync verification)
+sudo pacman -S --needed --noconfirm wget
+sudo flatpak install -y flathub com.brave.Browser
+
+# KVM/QEMU Virtualization Permissions and Tools
+sudo pacman -S --needed --noconfirm spice-gtk spice-vdagent virt-manager gnome-boxes libvirt
+for grp in kvm libvirt wheel storage; do
+  getent group "$grp" >/dev/null && sudo usermod -aG "$grp" "$USER"
+done
+
+# Printing
+# CUPS discovers IPP printers over Avahi. ipp-usb's udev rule starts itself
+# when a USB printer is plugged in. cups-browsed, which creates the permanent
+# queues Mint shows in the printer list, is installed after paru.
+sudo pacman -S --needed --noconfirm \
+  cups cups-dinit cups-filters ghostscript \
+  avahi avahi-dinit nss-mdns \
+  cups-pk-helper \
+  ipp-usb
+sudo dinitctl enable avahi-daemon
+sudo dinitctl enable cupsd
+sudo dinitctl start avahi-daemon
+sudo dinitctl start cupsd
+grep -q "mdns_minimal" /etc/nsswitch.conf || sudo sed -i 's/hosts: \(.*\)dns/hosts: \1mdns_minimal [NOTFOUND=return] dns/' /etc/nsswitch.conf
+getent group lp >/dev/null && sudo usermod -aG lp "$USER"
+
+#Syncthing & Syncthingy
+sudo pacman -S --needed --noconfirm syncthing-dinit syncthing && sudo flatpak install -y syncthingy
+
+# appimagetool support
+# Continues on individual failures; does not abort the parent script.
+(
+  _ok=0
+  _fail() { echo "warning: $*" >&2; _ok=1; }
+
+  sudo pacman -S --needed --noconfirm squashfs-tools fuse2 fuse3 curl \
+    || _fail "pacman could not install squashfs-tools/fuse2/fuse3/curl"
+
+  echo fuse | sudo tee /etc/modules-load.d/fuse.conf >/dev/null \
+    || _fail "could not write /etc/modules-load.d/fuse.conf"
+  sudo modprobe fuse \
+    || _fail "modprobe fuse failed (continuing; wrapper uses APPIMAGE_EXTRACT_AND_RUN)"
+
+  sudo mkdir -p /usr/local/lib/appimagetool /usr/local/bin \
+    || _fail "could not create /usr/local/{lib/appimagetool,bin}"
+
+  if curl -fsSL \
+    "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+    -o /tmp/appimagetool-x86_64.AppImage
+  then
+    sudo install -m 755 /tmp/appimagetool-x86_64.AppImage \
+      /usr/local/lib/appimagetool/appimagetool.AppImage \
+      || _fail "could not install appimagetool.AppImage into /usr/local/lib"
+  else
+    _fail "download of appimagetool continuous AppImage failed"
+  fi
+  rm -f /tmp/appimagetool-x86_64.AppImage
+
+  if sudo tee /usr/local/bin/appimagetool >/dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+exec /usr/local/lib/appimagetool/appimagetool.AppImage "$@"
+EOF
+  then
+    sudo chmod 755 /usr/local/bin/appimagetool \
+      || _fail "could not chmod /usr/local/bin/appimagetool"
+  else
+    _fail "could not write /usr/local/bin/appimagetool wrapper"
+  fi
+
+  rm -f "${HOME}/.local/bin/appimagetool"
+
+  command -v appimagetool >/dev/null 2>&1 \
+    || _fail "appimagetool not on PATH after install"
+  command -v mksquashfs >/dev/null 2>&1 \
+    || _fail "mksquashfs not on PATH after install"
+  appimagetool --version >/dev/null 2>&1 \
+    || _fail "appimagetool --version failed"
+  [[ -e /dev/fuse ]] \
+    || _fail "/dev/fuse missing (packaging can still work via extract-and-run)"
+
+  if [[ "${_ok}" -eq 0 ]]; then
+    echo "appimagetool: OK ($(command -v appimagetool))"
+  else
+    echo "appimagetool: completed with warnings" >&2
+  fi
+  exit 0
+)
+
+#chronyd for system clock
+sudo pacman -S --needed chrony chrony-dinit \
+  && sudo dinitctl enable chronyd \
+  && sudo dinitctl start chronyd \
+  && sleep 2 \
+  && sudo chronyc burst 4/4 \
+  && sudo chronyc makestep \
+  && chronyc tracking
+
+# ProtonDrive rclone engine support
+sudo pacman -S --needed --noconfirm rclone
+
+# Ollama local AI deployment
+# Vulkan plus the iGPU flag. Ollama finds the 780M and skips it unless both are set.
+# User dinit reads ~/.config/dinit.d before /etc/dinit.d/user, so both copies are installed.
+curl -fsSL https://ollama.com/install.sh | sh
+
+cfg="${XDG_CONFIG_HOME:-$HOME/.config}/dinit.d"
+mkdir -p "$cfg/boot.d"
+
+sudo mkdir -p /etc/dinit.d/user
+sudo tee /etc/dinit.d/user/ollama.env >/dev/null <<'EOF'
+OLLAMA_VULKAN=1
+OLLAMA_IGPU_ENABLE=1
+EOF
+sudo tee /etc/dinit.d/user/ollama >/dev/null <<'EOF'
+type            = process
+command         = /usr/bin/env OLLAMA_VULKAN=1 OLLAMA_IGPU_ENABLE=1 /usr/local/bin/ollama serve
+env-file        = ollama.env
+restart         = false
+smooth-recovery = true
+log-type        = buffer
+EOF
+
+cat > "$cfg/ollama.env" <<'EOF'
+OLLAMA_VULKAN=1
+OLLAMA_IGPU_ENABLE=1
+EOF
+cat > "$cfg/ollama" <<'EOF'
+type            = process
+command         = /usr/bin/env OLLAMA_VULKAN=1 OLLAMA_IGPU_ENABLE=1 /usr/local/bin/ollama serve
+env-file        = ollama.env
+restart         = false
+smooth-recovery = true
+log-type        = buffer
+EOF
+ln -sfn ../ollama "$cfg/boot.d/ollama"
+
+if dinitctl status ollama >/dev/null 2>&1; then
+  dinitctl rm-dep waits-for boot ollama 2>/dev/null || true
+  dinitctl stop ollama || true
+  dinitctl unload ollama || true
+  dinitctl start ollama
+  dinitctl add-dep waits-for boot ollama 2>/dev/null || true
+fi
+
+# Virtualbox deployment
+sudo pacman -Syu --needed --noconfirm virtualbox \
+  $([[ $(uname -r) == *"-arch"* ]] && echo "virtualbox-host-modules-arch" || echo "virtualbox-host-dkms linux-headers")
+sudo modprobe vboxdrv vboxnetadp vboxnetflt || true
+sudo mkdir -p /etc/modules-load.d
+echo -e "vboxdrv\nvboxnetadp\nvboxnetflt" | sudo tee /etc/modules-load.d/virtualbox.conf
+sudo gpasswd -a "$USER" vboxusers
+
+# Set default text editor mappings to COSMIC Text Editor
+xdg-mime default com.system76.CosmicEdit.desktop text/plain
+xdg-mime default com.system76.CosmicEdit.desktop application/x-zerosize
+xdg-mime default com.system76.CosmicEdit.desktop text/markdown
+
+# Paru AUR Helper Installation
+sudo pacman -S --needed --noconfirm base-devel git
+rm -rf /tmp/paru && mkdir -p /tmp/paru
+git clone https://aur.archlinux.org/paru.git /tmp/paru
+cd /tmp/paru
+makepkg -si --noconfirm
+cd ~ && rm -rf /tmp/paru
+
+# Mint-style automatic network printer queues
+paru -S --needed --noconfirm cups-browsed-git
+
+sudo tee /etc/dinit.d/cups-browsed >/dev/null <<'EOF'
+type            = process
+command         = /usr/bin/cups-browsed
+depends-on      = cupsd
+waits-for       = avahi-daemon
+waits-for       = network.target
+smooth-recovery = true
+EOF
+
+sudo tee /etc/cups/cups-browsed.conf >/dev/null <<'EOF'
+BrowseRemoteProtocols dnssd
+CreateIPPPrinterQueues All
+EOF
+
+sudo dinitctl enable cups-browsed
+sudo dinitctl start cups-browsed
+
+# Paru optimization — native chroot build support via artools isolation shims
+sudo pacman -S --needed --noconfirm artools-pkg
+sudo ln -sf /usr/bin/mkchrootpkg /usr/local/bin/makechrootpkg
+sudo ln -sf /usr/bin/mkchroot /usr/local/bin/mkarchroot
+sudo ln -sf /usr/bin/chroot-run /usr/local/bin/arch-nspawn
+
+sudo tee /etc/paru.conf > /dev/null << 'EOF'
+[options]
+PgpFetch
+Devel
+Provides
+DevelSuffixes = -git -cvs -svn -bzr -darcs -always -hg -fossil
+UseAsk
+SaveChanges
+CleanAfter
+UpgradeMenu
+Chroot
+EOF
+
+# Shell Theming via Starship Prompt engine
+sudo pacman -S --needed --noconfirm starship
+mkdir -p ~/.config
+
+# Prevent duplicate starship init hooks if script runs multiple times
+grep -q "starship init bash" ~/.bashrc || echo 'eval "$(starship init bash)"' >> ~/.bashrc
+
+cat > ~/.config/starship.toml << 'EOF'
+"$schema" = 'https://starship.rs/config-schema.json'
+format = """
+┌─$username$hostname$directory$git_branch$git_status$rust$python$nodejs$java$package
+└─▪ """
+
+[username]
+format = "[$user]($style)"
+style_user = "bold green"
+style_root = "bold red"
+show_always = true
+
+[hostname]
+format = "[@$hostname]($style)"
+style = "green"
+ssh_only = false
+
+[directory]
+format = "[ $path]($style)[$read_only]($read_only_style)"
+style = "cyan"
+truncation_length = 4
+truncate_to_repo = true
+
+[git_branch]
+format = "[ $symbol$branch]($style)"
+symbol = "±"
+style = "bold green"
+
+[git_status]
+format = "[$all_status$ahead_behind]($style)"
+style = "bold yellow"
+conflicted = " ✗"
+ahead = " ⇡${count}"
+behind = " ⇣${count}"
+diverged = " ⇕⇡${ahead_count}⇣${behind_count}"
+untracked = " ?"
+stashed = " $"
+modified = " !"
+staged = " +"
+renamed = " »"
+deleted = " ✘"
+
+[rust]
+format = "[ $symbol$version]($style)"
+style = "bold red"
+
+[python]
+format = "[ $symbol$version]($style)"
+style = "bold yellow"
+detect_files = ["requirements.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile", ".python-version"]
+detect_extensions = ["py"]
+detect_folders = [".venv", "venv"]
+
+[nodejs]
+format = "[ $symbol$version]($style)"
+style = "bold green"
+
+[java]
+format = "[ $symbol$version]($style)"
+style = "bold red"
+
+[package]
+format = "[ $symbol$version]($style)"
+style = "bold blue"
+
+[line_break]
+disabled = true
+EOF
+
+# Desktop Environment Fixes
+# Fix flatpak apps complaining about canberra-gtk-module
+flatpak override --user --unset-env=GTK_MODULES
+
+# Fix DBUS_SESSION_BUS_ADDRESS being set to "disabled:" on X11 environment pipelines
+grep -q "DBUS_SESSION_BUS_ADDRESS" ~/.xprofile 2>/dev/null || echo 'export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID/bus' >> ~/.xprofile
+
+#brave origin
+paru -S --needed --noconfirm brave-origin-bin
+
+#hard limits for gaming
+sudo grep -q "^$USER[[:space:]]\+hard[[:space:]]\+nofile[[:space:]]\+524288$" /etc/security/limits.conf || echo "$USER hard nofile 524288" | sudo tee -a /etc/security/limits.conf >/dev/null
+
+#flatpak steam symlink
+mkdir -p ~/Games/Steam
+ln -sfn ~/.var/app/com.valvesoftware.Steam/.steam/steam/steamapps/common ~/Games/Steam
+
+sudo groupadd dialout || true
+sudo groupadd uucp || true
+sudo usermod -aG dialout "$USER"
+sudo usermod -aG uucp "$USER"
+
+# Remove KDE / Plasma
+# Only runs from outside a Plasma session. Each list keeps only what's installed,
+# so a missing package doesn't abort the whole removal.
+if [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]]; then
+  echo -e "\n*** Still in Plasma: skipped KDE removal. Reboot, log into COSMIC, and run this script again. ***"
+  kde_removed=0
+else
+  # Keep these GPU tools when their KDE parent goes
+  for p in mesa-utils vulkan-tools; do pacman -Q "$p" &>/dev/null && sudo pacman -D --asexplicit "$p"; done
+
+  kde_pkgs=$( { pacman -Qqg plasma kde-applications 2>/dev/null; \
+    printf '%s\n' kwallet artix-plasma-splash artix-sddm-theme kaccounts-providers kaccounts-integration \
+      kio-gdrive kdialog kdoctools kwayland-integration sddm sddm-dinit powerdevil print-manager \
+      spectacle partitionmanager transmission-qt; } | sort -u | while read -r p; do pacman -Q "$p" &>/dev/null && echo "$p"; done )
+  [[ -n "$kde_pkgs" ]] && { sudo pacman -Rns --noconfirm $kde_pkgs || echo "warning: KDE package removal failed; check pacman output above" >&2; }
+
+  qt_pkgs=$(for p in accounts-qml-module plasma-wayland-protocols qt6-sensors qt5-quickcontrols artix-qt-presets qt6gtk2; do pacman -Q "$p" &>/dev/null && echo "$p"; done)
+  [[ -n "$qt_pkgs" ]] && { sudo pacman -Rns --noconfirm $qt_pkgs || echo "warning: leftover Qt package removal failed" >&2; }
+
+  # GTK torrent client in place of the Qt one
+  sudo pacman -S --needed --noconfirm transmission-gtk
+
+  # Leftover KDE config, data and cache (~/.config.pre-cosmic still has the config)
+  (cd ~/.config && rm -rf arkrc baloofileinformationrc baloofilerc dolphinrc gwenviewrc kactivitymanagerdrc \
+    kactivitymanagerd-statsrc kate kate-externaltoolspluginrc katerc kateschemarc katevirc kcminputrc \
+    kconf_updaterc kded5rc kdedefaults kdeglobals kglobalshortcutsrc kiorc konsolerc konsolesshconfig \
+    konversationrc kservicemenurc ksmserverrc ktimezonedrc ktrashrc kwalletrc kwinoutputconfig.json kwinrc \
+    kwinrulesrc kwriterc okularpartrc okularrc plasma-localerc plasmanotifyrc \
+    plasma-org.kde.plasma.desktop-appletsrc plasmaparc plasmashellrc plasma-welcomerc plasma-workspace \
+    powermanagementprofilesrc spectaclerc Trolltech.conf xdg-desktop-portal-kderc)
+  (cd ~/.local/share && rm -rf baloo dolphin gwenview kactivitymanagerd kate kded6 kio klipper knewstuff3 \
+    konsole krunnerstaterc kwalletd okular plasma plasma-systemmonitor sddm)
+  rm -rf ~/.cache/{kpackage-knshandler,krunner,kscreenlocker_greet,kscreen_osd_service,ksmserver-logout-greeter,ksplash,ksvg-elements,kwin,kwinsession.kcache,plasmashell,plasma-systemmonitor,plasma_theme_default.kcache,plasma_theme_oxygen.kcache} ~/.cache/ksycoca6_*
+  rm -f ~/kscreenlocker-*-patched.pkg.tar.zst
+  sudo rm -f /etc/pam.d/kde
+  kde_removed=1
+fi
+
+echo -e "\n--- Installation & Configuration Complete ---"
+if [[ "$kde_removed" -eq 0 ]]; then
+  echo "Reboot now. You'll land on the COSMIC greeter. Log in and run this script again to remove KDE."
+else
+  echo -e "Note: If the kernel was updated during this process, please reboot.\nOtherwise, just log out and back in to refresh your group permissions."
+fi
