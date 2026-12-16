@@ -200,7 +200,8 @@ fake_greetd() {
 
 @test "plasma_cosmic_leftovers clears COSMIC's files, keeping other PAM lines" {
   mkdir -p /etc/profile.d "$HOME/.config/cosmic" "$HOME/.config/xdg-desktop-portal" "$HOME/.config/gtk-4.0"
-  touch /etc/dinit.d/cosmic-greeter-daemon /etc/profile.d/cosmic-session-log.sh /etc/profile.d/dbus-user-bus.sh
+  touch /etc/dinit.d/cosmic-greeter-daemon /etc/profile.d/cosmic-session-log.sh
+  dbus_user_bus >/dev/null
   ln -s /usr/lib/polkit-1/polkit-agent-helper-1 /usr/libexec/polkit-agent-helper-1 2>/dev/null \
     || { mkdir -p /usr/libexec; ln -s /usr/lib/polkit-1/polkit-agent-helper-1 /usr/libexec/polkit-agent-helper-1; }
   printf 'auth include system-login\nauth       optional     pam_gnome_keyring.so\n' > /etc/pam.d/greetd
@@ -210,6 +211,7 @@ fake_greetd() {
     > "$HOME/.config/mimeapps.list"
   t task_plasma_cosmic_leftovers
   [ ! -e /etc/dinit.d/cosmic-greeter-daemon ] && [ ! -e /etc/profile.d/dbus-user-bus.sh ]
+  [ ! -e /usr/local/lib/wait-session-bus ] && [ ! -e "$HOME/.config/dinit.d/dbus" ]
   [ ! -L /usr/libexec/polkit-agent-helper-1 ]
   [ "$(cat /etc/pam.d/greetd)" = "auth include system-login" ]
   [ ! -e "$HOME/.config/cosmic" ] && [ ! -e "$HOME/.config/xdg-desktop-portal" ] && [ ! -e "$HOME/.config/gtk-4.0/gtk.css" ]
@@ -632,4 +634,127 @@ look_is_clean() {
   (( $(idx gnome_remove_others) < $(idx gnome_look) && $(idx gnome_look) < $(idx gnome_defaults) ))
   (( $(idx cosmic_remove_others) < $(idx cosmic_look) && $(idx cosmic_look) < $(idx cosmic_defaults) ))
   (( $(idx plasma_remove_cosmic) < $(idx plasma_look) ))
+}
+
+# --- GNOME extensions -----------------------------------------------------------
+# extensions.gnome.org, faked: extension-info answers for the uuids in
+# $FAKE_EGO, downloads are a zip with a metadata.json and a schema
+fake_ego() {
+  local z=$BATS_TEST_TMPDIR/zip
+  mkdir -p "$z/schemas"
+  echo '{"uuid": "x", "shell-version": ["51"]}' > "$z/metadata.json"
+  echo '<schemalist/>' > "$z/schemas/org.example.gschema.xml"
+  (cd "$z" && zip -qr ../ext.zip .)
+  stub_cmd gnome-shell
+  printf '#!/bin/sh\necho "GNOME Shell 51.1"\n' > "$STUB_BIN/gnome-shell"
+  curl() {
+    log_call "curl $*"
+    local url=${*: -1} out=
+    [[ $2 == -o || $1 == -fsSL && $2 == -o ]] && out=$3
+    if [[ $url == *extension-info* ]]; then
+      local u=${url#*uuid=}; u=${u%%&*}
+      [[ " ${FAKE_EGO:-} " == *" $u "* ]] || return 22
+      echo "{\"download_url\": \"/download-extension/$u.shell-extension.zip\"}"
+    elif [[ $url == *download-extension* ]]; then
+      cp "$BATS_TEST_TMPDIR/ext.zip" "$out"
+    else
+      return 22
+    fi
+  }
+}
+
+@test "--extensions picks extensions; none and unknown ids" {
+  EXTENSIONS=caffeine,vitals
+  t select_from_args
+  [ "$(selected_extensions | xargs)" = "caffeine vitals" ]
+  EXTENSIONS=none
+  t select_from_args
+  [ -z "$(selected_extensions)" ]
+  EXTENSIONS=nope
+  run select_from_args
+  [ "$status" -eq 1 ] && [[ $output == *"unknown extension 'nope'"* ]]
+}
+
+@test "the default extensions are Extension Manager, AppIndicator and Dash to Dock" {
+  t select_from_args
+  [ "$(selected_extensions | xargs)" = "extension-manager appindicator dash-to-dock" ]
+}
+
+@test "every extension has a label short enough for the menus, and ids are unique" {
+  local id
+  for id in "${EXT_IDS[@]}"; do (( ${#EXT_LABEL[$id]} <= 70 )); done
+  [ "$(printf '%s\n' "${EXT_IDS[@]}" | sort | uniq -d)" = "" ]
+}
+
+@test "gnome_extensions with nothing picked does nothing" {
+  EXT_SELECTED=()
+  t task_gnome_extensions
+  not_called "curl"
+}
+
+@test "gnome_extensions installs the build for this GNOME version and compiles its schemas" {
+  fake_ego
+  FAKE_EGO="caffeine@patapon.info"
+  EXT_SELECTED=([caffeine]=1)
+  run t task_gnome_extensions
+  [ "$status" -eq 3 ]   # no session bus: switched on later
+  local d=$HOME/.local/share/gnome-shell/extensions/caffeine@patapon.info
+  [ -f "$d/metadata.json" ]
+  called "extension-info/?uuid=caffeine@patapon.info&shell_version=51"
+  called "glib-compile-schemas $d/schemas"
+}
+
+@test "gnome_extensions switches them on in a session, keeping ones already on" {
+  fake_ego
+  FAKE_EGO="caffeine@patapon.info Vitals@CoreCoding.com"
+  EXT_SELECTED=([caffeine]=1 [vitals]=1)
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/bus
+  FAKE_GSETTINGS_GET="['user-theme@gnome-shell-extensions.gcampax.github.com']"
+  t task_gnome_extensions
+  called "gsettings set org.gnome.shell enabled-extensions ['user-theme@gnome-shell-extensions.gcampax.github.com', 'caffeine@patapon.info', 'Vitals@CoreCoding.com']"
+  called "gsettings set org.gnome.shell disable-user-extensions false"
+  grep -q "turn on at your next login" "$NOTES_FILE"
+}
+
+@test "enable_extensions starts from an empty list" {
+  FAKE_GSETTINGS_GET="@as []"
+  t enable_extensions a@b
+  called "gsettings set org.gnome.shell enabled-extensions ['a@b']"
+}
+
+@test "gnome_extensions skips one already installed, and reports one with no build" {
+  fake_ego
+  FAKE_EGO=""
+  mkdir -p "$HOME/.local/share/gnome-shell/extensions/caffeine@patapon.info"
+  echo '{}' > "$HOME/.local/share/gnome-shell/extensions/caffeine@patapon.info/metadata.json"
+  EXT_SELECTED=([caffeine]=1 [vitals]=1)
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/bus
+  run t task_gnome_extensions
+  [ "$status" -eq 1 ]
+  [[ $output == *"Caffeine: already installed"* ]]
+  [[ $output == *"Vitals: no build for GNOME 51"* ]]
+  [ ! -e "$HOME/.local/share/gnome-shell/extensions/Vitals@CoreCoding.com" ]
+  grep -q "Not installed (no build for GNOME 51 yet, or no network): Vitals" "$NOTES_FILE"
+}
+
+@test "gnome_extensions installs Extension Manager from Flathub" {
+  fake_ego
+  EXT_SELECTED=([extension-manager]=1)
+  t task_gnome_extensions
+  called "flatpak install -y --noninteractive flathub com.mattjakeman.ExtensionManager"
+}
+
+@test "gnome_extensions needs GNOME installed" {
+  EXT_SELECTED=([caffeine]=1)
+  run t task_gnome_extensions
+  [ "$status" -eq 1 ]
+}
+
+@test "removing GNOME takes its extensions and Extension Manager" {
+  installed gnome-shell
+  FAKE_FLATPAKS=com.mattjakeman.ExtensionManager
+  mkdir -p "$HOME/.local/share/gnome-shell/extensions/x"
+  t remove_gnome
+  [ ! -e "$HOME/.local/share/gnome-shell" ]
+  called "flatpak uninstall -y --noninteractive com.mattjakeman.ExtensionManager"
 }

@@ -9,7 +9,7 @@ TOOLBOX=${TOOLBOX:-/src/artix-toolbox.sh}
 # Paths tasks write outside $HOME; cleared before every test
 TOUCHED=(/etc/dinit.d /etc/greetd /etc/pam.d/greetd /etc/pam.d/greetd.bak /etc/pam.d/kde /etc/profile.d/dbus-user-bus.sh
   /etc/profile.d/cosmic-session-log.sh /etc/sddm.conf.d /etc/paru.conf /etc/cups /etc/modules-load.d
-  /usr/local/lib/backlight-state /usr/local/lib/numlock-on /usr/local/bin/arch-nspawn
+  /usr/local/lib/backlight-state /usr/local/lib/numlock-on /usr/local/lib/wait-session-bus /usr/local/bin/arch-nspawn
   /usr/local/bin/nm-connection-editor /usr/local/bin/makechrootpkg /usr/local/bin/mkarchroot /usr/libexec/polkit-agent-helper-1
   /usr/share/cosmic /usr/lib/pop-launcher /var/lib/backlight /var/cache/tuigreet /usr/lib/gnome-session-init-worker
   /usr/bin/gnome-shell /usr/share/applications /usr/local/share/applications /etc/security/limits.conf)

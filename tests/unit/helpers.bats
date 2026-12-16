@@ -206,10 +206,33 @@ password   optional     pam_gnome_keyring.so'
   rm -f /etc/pam.d/tbxlogin /etc/pam.d/tbxlogin.bak
 }
 
-@test "dbus_user_bus writes the login-shell bus hook, and it's valid sh" {
+@test "dbus_user_bus starts the bus in the login session; user dinit only waits for it" {
   t dbus_user_bus
   sh -n /etc/profile.d/dbus-user-bus.sh
-  grep -q 'unix:path=$XDG_RUNTIME_DIR/bus' /etc/profile.d/dbus-user-bus.sh
+  grep -q 'dbus-daemon --session --fork' /etc/profile.d/dbus-user-bus.sh
+  [ -x /usr/local/lib/wait-session-bus ] && sh -n /usr/local/lib/wait-session-bus
+  grep -q 'command = /usr/local/lib/wait-session-bus' "$HOME/.config/dinit.d/dbus"
+  grep -q 'log out and back in' "$NOTES_FILE"
+}
+
+@test "dbus_user_bus leaves a graphical login's existing bus address and text logins alone" {
+  t dbus_user_bus
+  out=$(DBUS_SESSION_BUS_ADDRESS=unix:path=/x XDG_RUNTIME_DIR=/nonexistent XDG_SESSION_ID=1 \
+    XDG_SESSION_TYPE=wayland sh -c '. /etc/profile.d/dbus-user-bus.sh; echo "$DBUS_SESSION_BUS_ADDRESS"')
+  [ "$out" = unix:path=/x ]
+  out=$(env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/nonexistent XDG_SESSION_ID=1 \
+    XDG_SESSION_TYPE=tty sh -c '. /etc/profile.d/dbus-user-bus.sh; echo "${DBUS_SESSION_BUS_ADDRESS:-none}"')
+  [ "$out" = none ]
+}
+
+@test "dbus_user_bus_remove undoes it, keeping a dinit dbus service it didn't write" {
+  t dbus_user_bus
+  t dbus_user_bus_remove
+  [ ! -e /etc/profile.d/dbus-user-bus.sh ] && [ ! -e /usr/local/lib/wait-session-bus ]
+  [ ! -e "$HOME/.config/dinit.d/dbus" ]
+  echo 'type = process' > "$HOME/.config/dinit.d/dbus"
+  t dbus_user_bus_remove
+  [ -f "$HOME/.config/dinit.d/dbus" ]
 }
 
 @test "keyring_name_note only speaks up for a keyring not named login" {

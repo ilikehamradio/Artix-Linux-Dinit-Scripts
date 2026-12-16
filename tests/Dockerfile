@@ -3,7 +3,7 @@
 FROM artixlinux/artixlinux:latest
 
 RUN pacman -Syu --noconfirm --needed bash sudo git libnewt diffutils gawk sed grep findutils \
-      which procps-ng shadow coreutils kbd libutempter \
+      which procps-ng shadow coreutils kbd libutempter jq zip unzip \
     && pacman -Scc --noconfirm
 
 # bats-core (not packaged for Artix), pinned

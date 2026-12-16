@@ -60,6 +60,7 @@ whiptail() {
 @test "picking a desktop ticks all its tweaks, then the checklist can untick some" {
   answer 0 gnome
   answer 0 "$(section_tasks gnome | grep -v gnome_shred)"
+  answer 0 "appindicator"
   t ui_desktop
   [ "$DESKTOP" = gnome ]
   [ "$(count_selected gnome)" -eq $(( $(section_tasks gnome | wc -l) - 1 )) ]
@@ -96,11 +97,14 @@ whiptail() {
   answer 0 desktop
   answer 0 gnome
   answer 0 "$(section_tasks gnome)"
+  answer 0 $'appindicator\nvitals'
   answer 0 apply
   answer 0 ""          # review: Apply
   t ui_main
   [ "$DESKTOP" = gnome ]
   [ "$(count_selected gnome)" -gt 0 ] && [ "$(count_selected general)" -gt 0 ]
+  [ "$(selected_extensions | xargs)" = "appindicator vitals" ]
+  grep -q "GNOME extensions     \[2 picked\]" "$STUB_LOG"
   grep -q -- "--yes-button Apply --no-button Back --yesno" "$STUB_LOG"
 }
 
@@ -153,4 +157,40 @@ whiptail() {
   tput() { [[ $1 == lines ]] && echo 100 || echo 300; }
   t ui_size
   [ "$UI_W" -le 96 ]
+}
+
+@test "picking GNOME offers the extensions, with the defaults ticked" {
+  answer 0 gnome
+  answer 0 "$(section_tasks gnome)"
+  answer 0 $'caffeine\nclipboard'
+  ext_select_defaults
+  t ui_desktop
+  grep -qF "appindicator ${EXT_LABEL[appindicator]} ON" "$STUB_LOG"
+  grep -qF "caffeine ${EXT_LABEL[caffeine]} OFF" "$STUB_LOG"
+  [ "$(selected_extensions | xargs)" = "caffeine clipboard" ]
+}
+
+@test "no extensions checklist when the extensions task is unticked, or for other desktops" {
+  answer 0 gnome
+  answer 0 "$(section_tasks gnome | grep -v gnome_extensions)"
+  t ui_desktop
+  ! grep -qF -- "--title  GNOME extensions " "$STUB_LOG"
+  answer 0 cosmic; answer 0 "$(section_tasks cosmic)"
+  t ui_desktop
+  ! grep -qF -- "--title  GNOME extensions " "$STUB_LOG"
+}
+
+@test "the main menu only shows GNOME extensions when GNOME is picked" {
+  answer 0 quit
+  run t ui_main
+  ! grep -qF "GNOME extensions     [" "$STUB_LOG"
+}
+
+@test "the review lists the picked extensions under their task" {
+  SELECTED=([gnome_extensions]=1)
+  EXT_SELECTED=([caffeine]=1 [vitals]=1)
+  answer 0 ""
+  t ui_review
+  grep -q "^       - Caffeine" "$STUB_LOG"
+  grep -q "^       - Vitals" "$STUB_LOG"
 }

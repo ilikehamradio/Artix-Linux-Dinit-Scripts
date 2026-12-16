@@ -248,21 +248,97 @@ greetd_pam_keyring() {
     }' "$pam.bak" | sudo tee "$pam" >/dev/null
 }
 
-# One session bus: dinit's userspawn already runs one at $XDG_RUNTIME_DIR/bus
-# (pipewire and wireplumber are on it). COSMIC's start-cosmic and GNOME's
-# gnome-session both go through a login shell; pointing that shell at the bus
-# makes the whole session (and gnome-keyring's org.freedesktop.secrets) use it
-# instead of a second, private one that can't see pipewire or the keyring.
+# One session bus at $XDG_RUNTIME_DIR/bus, shared by the desktop, pipewire /
+# wireplumber and gnome-keyring's org.freedesktop.secrets, instead of a second,
+# private one that can't see pipewire or the keyring. COSMIC's start-cosmic and
+# GNOME's gnome-session both go through a login shell, and the hook below
+# starts the bus there.
+#
+# It must run inside the elogind login session, not under userspawn's dinit:
+# apps the bus starts (D-Bus activation: GNOME Console, Files...) land in the
+# bus's cgroup, and outside the session's cgroup polkit sees them as neither
+# active nor local. Then e.g. "flatpak install" fails with "Flatpak system
+# operation Deploy not allowed for user", with no password prompt. So the hook
+# starts the bus, and replaces one left outside a live session (dinit's own,
+# or one from an earlier login); the user dinit "dbus" service only waits for it.
 dbus_user_bus() {
-  put_file --sudo /etc/profile.d/dbus-user-bus.sh <<'EOF'
-# Use dinit's per-user D-Bus as the session bus (see artix-toolbox.sh)
-if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -n "$XDG_RUNTIME_DIR" ]; then
-  _i=0
-  while [ ! -S "$XDG_RUNTIME_DIR/bus" ] && [ $_i -lt 50 ]; do sleep 0.1; _i=$((_i + 1)); done
-  [ -S "$XDG_RUNTIME_DIR/bus" ] && export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-  unset _i
+  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/dinit.d" changed=
+  put_file --sudo /etc/profile.d/dbus-user-bus.sh <<'EOF' && changed=1
+# Session D-Bus for a graphical login, run inside the elogind login session so
+# polkit sees the apps it starts as active and local (see artix-toolbox.sh)
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$XDG_SESSION_ID" ]; then
+  case $XDG_SESSION_TYPE in wayland|x11)
+    _bus=$XDG_RUNTIME_DIR/bus
+    # PID of the bus already on that socket, if any
+    _pid=$(dbus-send --bus="unix:path=$_bus" --dest=org.freedesktop.DBus --print-reply=literal \
+      /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.DBus 2>/dev/null)
+    _pid=${_pid##* }
+    if [ -n "$_pid" ]; then
+      # Keep it only if it lives in a session that is still logged in
+      _cg=$(sed -n 's|^0::/||p' /proc/"$_pid"/cgroup 2>/dev/null)
+      case $_cg in
+        '' | *[!0-9]*) _state= ;;
+        *) _state=$(loginctl show-session "$_cg" -p State --value 2>/dev/null) ;;
+      esac
+      case $_state in active | online) ;; *)
+        kill "$_pid" 2>/dev/null
+        _i=0
+        while kill -0 "$_pid" 2>/dev/null && [ $_i -lt 30 ]; do sleep 0.1; _i=$((_i + 1)); done
+        _pid= ;;
+      esac
+    fi
+    if [ -z "$_pid" ]; then
+      rm -f "$_bus"
+      dbus-daemon --session --fork --address="unix:path=$_bus" >/dev/null 2>&1
+      _i=0
+      while [ ! -S "$_bus" ] && [ $_i -lt 50 ]; do sleep 0.1; _i=$((_i + 1)); done
+    fi
+    [ -S "$_bus" ] && export DBUS_SESSION_BUS_ADDRESS="unix:path=$_bus"
+    unset _bus _pid _cg _state _i
+    ;;
+  esac
 fi
 EOF
+
+  put_file --sudo /usr/local/lib/wait-session-bus 755 <<'EOF' && changed=1
+#!/bin/sh
+# User dinit "dbus" service (see artix-toolbox.sh): the login session starts the
+# session bus (/etc/profile.d/dbus-user-bus.sh); this waits for it so pipewire
+# and wireplumber start after it. Never fails: without one (a text-console
+# login) they start without a session bus.
+bus=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus
+i=0
+while [ $i -lt 150 ]; do
+  if dbus-send --bus="unix:path=$bus" --dest=org.freedesktop.DBus --print-reply \
+       /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null 2>&1; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" dinitctl setenv DBUS_SESSION_BUS_ADDRESS || :
+    exit 0
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
+exit 0
+EOF
+
+  # Shadows /etc/dinit.d/user/dbus (dbus-dinit-user): user dinit reads
+  # ~/.config/dinit.d first, and pipewire's "depends-on = dbus" finds this one.
+  # Not reloaded now: stopping the running bus would take the desktop with it.
+  put_file "$cfg/dbus" <<'EOF' && changed=1
+# Written by the Artix Linux Toolbox. The session bus belongs to the login
+# session (/etc/profile.d/dbus-user-bus.sh); this only waits for it.
+type    = scripted
+command = /usr/local/lib/wait-session-bus
+EOF
+  [[ -n $changed ]] && note "Session bus moved into the login session: log out and back in for it to take effect."
+  return 0
+}
+
+# Undo dbus_user_bus (Plasma starts its own session bus): dinit's own user bus
+# service comes back at the next login.
+dbus_user_bus_remove() {
+  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/dinit.d"
+  sudo rm -f /etc/profile.d/dbus-user-bus.sh /usr/local/lib/wait-session-bus
+  grep -qs 'Artix Linux Toolbox' "$cfg/dbus" && rm -f "$cfg/dbus"
   return 0
 }
 
@@ -352,8 +428,11 @@ remove_gnome() {
   [[ " $REMOVED " == *" esettingsd "* ]] && ! have_pkg esettingsd && pkg_install blocaled
   [[ -n $REMOVED ]] || return 0
   drop_orphans
-  # GNOME Shell extensions, the Files shred script, tuigreet's memory
+  # GNOME Shell extensions (and Extension Manager), the Files shred script,
+  # tuigreet's memory
   rm -rf ~/.local/share/gnome-shell ~/.local/share/nautilus
+  flatpak info com.mattjakeman.ExtensionManager &>/dev/null \
+    && sudo flatpak uninstall -y --noninteractive com.mattjakeman.ExtensionManager
   sudo rm -rf /var/cache/tuigreet
   echo "removed GNOME"
 }
@@ -597,8 +676,8 @@ task_cosmic_keyring() {
   # cosmic-greeter uses PAM's "login" service, named in greetd's config.
   # PAM alone isn't enough: start-cosmic runs "gnome-keyring-daemon --start"
   # before it has a session bus, then makes a private one with dbus-run-session,
-  # so the keyring never registers org.freedesktop.secrets. dbus_user_bus points
-  # the login shell start-cosmic runs first at dinit's user bus.
+  # so the keyring never registers org.freedesktop.secrets. dbus_user_bus starts
+  # the shared session bus in the login shell start-cosmic runs first.
   pkg_install seahorse gnome-keyring
   greetd_pam_keyring
   dbus_user_bus
@@ -1002,7 +1081,8 @@ task_plasma_cosmic_leftovers() {
   # this is a no-op on a machine that never had COSMIC.
   # Login screen leftovers (greetd's own service went with the SDDM swap)
   sudo rm -f /etc/dinit.d/cosmic-greeter-daemon /var/log/dinit/cosmic-greeter-daemon.log
-  sudo rm -f /etc/profile.d/cosmic-session-log.sh /etc/profile.d/dbus-user-bus.sh
+  sudo rm -f /etc/profile.d/cosmic-session-log.sh
+  dbus_user_bus_remove
   sudo rm -f /usr/local/bin/nm-connection-editor   # Network+ editor shim
 
   # polkit helper link COSMIC's agent needed (only ours: no package owns it)
@@ -1202,7 +1282,7 @@ EOF
 task gnome_keyring gnome "Unlock gnome-keyring at login (PAM + session bus)"
 task_gnome_keyring() {
   # GDM's PAM setup would do this; greetd's doesn't. gnome-session re-execs
-  # through a login shell, which dbus_user_bus points at dinit's user bus.
+  # through a login shell, where dbus_user_bus starts the shared session bus.
   pkg_install seahorse gnome-keyring
   greetd_pam_keyring
   dbus_user_bus
@@ -1856,6 +1936,111 @@ task_cosmic_dock() {
   sed -i "s/\"firefox\"/\"$browser\"/" "$fav"
 }
 
+# --- GNOME extensions -----------------------------------------------------
+# Popular extensions offered when GNOME is the target: id|uuid|label|default.
+# Installed from extensions.gnome.org, which serves the build made for the
+# running GNOME version. An empty uuid is the Extension Manager app (Flathub).
+GNOME_EXTENSIONS=(
+  "extension-manager||Extension Manager app: browse, update and set up extensions|on"
+  "appindicator|appindicatorsupport@rgcjonas.gmail.com|AppIndicator: tray icons (Nextcloud, Steam, Syncthing...)|on"
+  "dash-to-dock|dash-to-dock@micxgx.gmail.com|Dash to Dock: the dash as an always-there dock|on"
+  "dash-to-panel|dash-to-panel@jderose9.github.com|Dash to Panel: one Windows-style taskbar (not with a dock)|off"
+  "arcmenu|arcmenu@arcmenu.com|ArcMenu: a start menu|off"
+  "blur-my-shell|blur-my-shell@aunetx|Blur my Shell: blurred top bar, overview and dash|off"
+  "caffeine|caffeine@patapon.info|Caffeine: keep the screen awake on demand|off"
+  "clipboard|clipboard-indicator@tudmotu.com|Clipboard Indicator: clipboard history|off"
+  "vitals|Vitals@CoreCoding.com|Vitals: CPU, memory and temperatures in the top bar|off"
+  "just-perfection|just-perfection-desktop@just-perfection|Just Perfection: hide or tweak any part of the shell|off"
+  "tiling-assistant|tiling-assistant@leleat-on-github|Tiling Assistant: Windows-style window snapping|off"
+  "gsconnect|gsconnect@andyholmes.github.io|GSConnect: KDE Connect for your phone|off"
+  "desktop-icons|ding@rastersoft.com|Desktop Icons NG: files and icons on the desktop|off"
+  "quick-settings|quick-settings-tweaks@qwreey|Quick Settings Tweaks: more in the quick settings menu|off"
+  "bluetooth-battery|Bluetooth-Battery-Meter@maniacx.github.com|Bluetooth Battery Meter: headset battery levels|off"
+  "weather|openweather-extension@penguin-teal.github.io|OpenWeather Refined: weather in the top bar|off"
+  "search-light|search-light@icedman.github.com|Search Light: Spotlight-style search popup|off"
+  "burn-my-windows|burn-my-windows@schneegans.github.com|Burn My Windows: window open and close effects|off"
+)
+EXT_IDS=()
+declare -gA EXT_UUID=() EXT_LABEL=() EXT_DEFAULT=() EXT_SELECTED=()
+for _e in "${GNOME_EXTENSIONS[@]}"; do
+  IFS='|' read -r _id _uuid _label _def <<<"$_e"
+  EXT_IDS+=("$_id"); EXT_UUID[$_id]=$_uuid; EXT_LABEL[$_id]=$_label; EXT_DEFAULT[$_id]=$_def
+done
+unset _e _id _uuid _label _def
+
+ext_select_defaults() {
+  local id
+  EXT_SELECTED=()
+  for id in "${EXT_IDS[@]}"; do [[ ${EXT_DEFAULT[$id]} == on ]] && EXT_SELECTED[$id]=1; done
+  return 0
+}
+
+# Picked extension ids, in list order
+selected_extensions() {
+  local id
+  for id in "${EXT_IDS[@]}"; do [[ -n ${EXT_SELECTED[$id]:-} ]] && echo "$id"; done
+  return 0
+}
+
+# Add UUIDs to GNOME's enabled extensions (they load at the next login)
+enable_extensions() {
+  local cur u list=() new
+  cur=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null)
+  mapfile -t list < <(grep -o "'[^']*'" <<<"$cur" | tr -d "'")
+  for u; do [[ " ${list[*]} " == *" $u "* ]] || list+=("$u"); done
+  new=$(printf "'%s', " "${list[@]}")
+  gsettings set org.gnome.shell enabled-extensions "[${new%, }]"
+  gsettings set org.gnome.shell disable-user-extensions false
+}
+
+task gnome_extensions gnome "Popular GNOME extensions (you pick which)"
+task_gnome_extensions() {
+  local ids=() id uuid ver dir tmp url enable=() failed=()
+  mapfile -t ids < <(selected_extensions)
+  (( ${#ids[@]} )) || { echo "no extensions picked"; return 0; }
+  ver=$(gnome-shell --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
+  [[ -n $ver ]] || { echo "error: gnome-shell isn't installed" >&2; return 1; }
+  pkg_install curl jq unzip
+  dir=${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions
+  tmp=$(mktemp -d)
+  for id in "${ids[@]}"; do
+    uuid=${EXT_UUID[$id]}
+    if [[ -z $uuid ]]; then
+      pkg_install flatpak
+      sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+      flatpak_install com.mattjakeman.ExtensionManager
+      continue
+    fi
+    if [[ -f $dir/$uuid/metadata.json ]]; then
+      echo "${EXT_LABEL[$id]%%:*}: already installed"
+      enable+=("$uuid")
+      continue
+    fi
+    # The build for this GNOME version, if the author has made one
+    url=$(curl -fsSL "https://extensions.gnome.org/extension-info/?uuid=$uuid&shell_version=$ver" 2>/dev/null \
+      | jq -r '.download_url // empty' 2>/dev/null)
+    if [[ -n $url ]] && curl -fsSL -o "$tmp/ext.zip" "https://extensions.gnome.org$url" \
+        && mkdir -p "$dir/$uuid" && unzip -qo "$tmp/ext.zip" -d "$dir/$uuid"; then
+      [[ -d $dir/$uuid/schemas ]] && glib-compile-schemas "$dir/$uuid/schemas"
+      echo "${EXT_LABEL[$id]%%:*}: installed"
+      enable+=("$uuid")
+    else
+      rm -rf "${dir:?}/$uuid"
+      echo "warning: ${EXT_LABEL[$id]%%:*}: no build for GNOME $ver, or the download failed" >&2
+      failed+=("${EXT_LABEL[$id]%%:*}")
+    fi
+    rm -f "$tmp/ext.zip"
+  done
+  rm -rf "$tmp"
+  (( ${#failed[@]} )) && note "Not installed (no build for GNOME $ver yet, or no network): ${failed[*]}. Extension Manager can add them once they're updated."
+  if (( ${#enable[@]} )); then
+    [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] || { defer "extensions are switched on from a desktop session"; return; }
+    enable_extensions "${enable[@]}"
+    note "Your GNOME extensions turn on at your next login. Set them up in Extension Manager (or the Extensions app)."
+  fi
+  (( ${#failed[@]} == 0 ))
+}
+
 task gnome_dash gnome "Dash: pin your browser in place of Epiphany, drop Software"
 task_gnome_dash() {
   # A dash that pins neither is left alone
@@ -2062,6 +2247,7 @@ ASSUME_YES=0
 LIST_ONLY=0
 ONLY=
 SKIP=
+EXTENSIONS=
 NO_GENERAL=0
 FORCE=0
 
@@ -2110,9 +2296,17 @@ current_desktop() {
   return 0
 }
 
-# Build SELECTED from the command line (no menus)
+# Build SELECTED (and the GNOME extensions) from the command line (no menus)
 select_from_args() {
   local id
+  ext_select_defaults
+  if [[ -n $EXTENSIONS ]]; then
+    EXT_SELECTED=()
+    [[ $EXTENSIONS == none ]] || for id in ${EXTENSIONS//,/ }; do
+      [[ -n ${EXT_UUID[$id]+x} ]] || { echo "error: unknown extension '$id' (see --list)" >&2; return 1; }
+      EXT_SELECTED[$id]=1
+    done
+  fi
   if [[ -n $ONLY ]]; then
     for id in ${ONLY//,/ }; do
       is_task "$id" || { echo "error: unknown task '$id' (see --list)" >&2; return 1; }
@@ -2242,7 +2436,23 @@ Space selects, Enter confirms." "$UI_H" "$UI_W" "$UI_L" "${items[@]}") || return
   select_defaults "$DESKTOP"
   ui_pick_section "$DESKTOP" "${DESKTOP_NAME[$DESKTOP]} tweaks" \
 "Everything the ${DESKTOP_NAME[$DESKTOP]} migration does. Untick what you don't want.
-Space toggles, Enter confirms." || { clear_section "$DESKTOP"; DESKTOP=; }
+Space toggles, Enter confirms." || { clear_section "$DESKTOP"; DESKTOP=; return 0; }
+  [[ $DESKTOP == gnome && -n ${SELECTED[gnome_extensions]:-} ]] && ui_extensions
+  return 0
+}
+
+ui_extensions() {
+  local id out items=()
+  for id in "${EXT_IDS[@]}"; do
+    items+=("$id" "${EXT_LABEL[$id]}" "$([[ -n ${EXT_SELECTED[$id]:-} ]] && echo ON || echo OFF)")
+  done
+  ui_size
+  out=$(ui "GNOME extensions" --separate-output --checklist \
+"Popular extensions to install from extensions.gnome.org (the build for your
+GNOME version). They switch on at your next login. Space toggles, Enter confirms." \
+    "$UI_H" "$UI_W" "$UI_L" "${items[@]}") || return 0
+  EXT_SELECTED=()
+  for id in $(ui_tags "$out"); do EXT_SELECTED[$id]=1; done
   return 0
 }
 
@@ -2260,6 +2470,10 @@ ui_review() {
   for id in $(selected_tasks); do
     ((n++))
     text+=$(printf '%3d. %s' "$n" "${TASK_LABEL[$id]}")"\n"
+    if [[ $id == gnome_extensions ]]; then
+      local e
+      for e in $(selected_extensions); do text+="       - ${EXT_LABEL[$e]%%:*}\n"; done
+    fi
   done
   if (( n == 0 )); then
     ui "Nothing to do" --msgbox "Nothing is selected yet." 8 50
@@ -2272,23 +2486,28 @@ ui_review() {
 }
 
 ui_main() {
-  local choice dname
+  local choice dname ext_item
   ui_detect || { echo "error: no whiptail or dialog; use --yes with --desktop/--only" >&2; return 1; }
   select_defaults general
+  ext_select_defaults
   while :; do
     dname=${DESKTOP:+${DESKTOP_NAME[$DESKTOP]} ($(count_selected "$DESKTOP") tasks)}
+    ext_item=()
+    [[ $DESKTOP == gnome ]] && ext_item=(extensions "GNOME extensions     [$(selected_extensions | wc -l) picked]")
     ui_size
     choice=$(ui "Main menu" --menu \
 "Set up this Artix + dinit machine. Pick a section, then Review and apply.
 Nothing changes until you apply." "$UI_H" "$UI_W" "$UI_L" \
       desktop "Desktop migration    [${dname:-no change}]" \
       general "General setup        [$(count_selected general) of $(section_tasks general | wc -l) selected]" \
+      "${ext_item[@]}" \
       apply   "Review and apply" \
       about   "About" \
       quit    "Quit without changes") || return 1
     case $choice in
       desktop) ui_desktop ;;
       general) ui_general ;;
+      extensions) ui_extensions ;;
       apply)   ui_review && { clear; return 0; } ;;
       about)   ui "About" --msgbox \
 "$TOOLBOX_NAME $TOOLBOX_VERSION
@@ -2491,6 +2710,8 @@ With no options, opens the menus.
   --only IDS       run just these tasks (comma-separated ids, see --list)
   --skip IDS       leave these tasks out
   --no-general     leave out the general tasks
+  --extensions IDS GNOME extensions to install (see --list; "none" for none;
+                   default: the ones marked *)
   -y, --yes        no menus: run the selection straight away
   -n, --dry-run    show what would run, change nothing
   -l, --list       list every task id and what it does
@@ -2500,6 +2721,7 @@ With no options, opens the menus.
 
 Examples:
   ${0##*/} --desktop gnome --yes
+  ${0##*/} --desktop gnome --extensions appindicator,caffeine,vitals --yes
   ${0##*/} --only quickemu,kvm,numlock --yes
   ${0##*/} --desktop cosmic --skip cosmic_greeter_fix,ollama --dry-run
 EOF
@@ -2513,6 +2735,10 @@ list_tasks() {
       printf '  %-24s %s\n' "$id" "${TASK_LABEL[$id]}"
     done
   done
+  printf '%s\n' "${c_bold}[gnome extensions]${c_off} (--extensions; * = picked by default)"
+  for id in "${EXT_IDS[@]}"; do
+    printf '  %-22s %s %s\n' "$id" "$([[ ${EXT_DEFAULT[$id]} == on ]] && echo '*' || echo ' ')" "${EXT_LABEL[$id]}"
+  done
 }
 
 parse_args() {
@@ -2524,6 +2750,8 @@ parse_args() {
       --only=*) ONLY=${1#*=} ;;
       --skip) SKIP=${2:-}; shift ;;
       --skip=*) SKIP=${1#*=} ;;
+      --extensions) EXTENSIONS=${2:-}; shift ;;
+      --extensions=*) EXTENSIONS=${1#*=} ;;
       --no-general) NO_GENERAL=1 ;;
       -y|--yes) ASSUME_YES=1 ;;
       -n|--dry-run) DRY_RUN=1 ;;
