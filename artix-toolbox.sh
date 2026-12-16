@@ -130,7 +130,9 @@ add_groups() {
   local grp
   for grp; do
     getent group "$grp" >/dev/null || continue
-    getent group "$grp" | cut -d: -f4 | tr , '\n' | grep -qx "$USER" || sudo usermod -aG "$grp" "$USER"
+    getent group "$grp" | cut -d: -f4 | tr , '\n' | grep -qx "$USER" && continue
+    # Recorded so the summary can say to log out and back in
+    sudo usermod -aG "$grp" "$USER" && [[ -n ${NOTES_FILE:-} ]] && echo "$grp" >> "$NOTES_FILE.groups"
   done
   return 0
 }
@@ -356,6 +358,31 @@ remove_gnome() {
   echo "removed GNOME"
 }
 
+# Remove SnapPea (COSMIC's screenshot tool, built from source and installed
+# with "just install", so no package tracks it) and its source checkout
+remove_snappea() {
+  local f
+  if [[ -x /usr/bin/snappea || -f /usr/share/applications/io.github.hojjatabdollahi.snappea.desktop ]]; then
+    sudo rm -f /usr/bin/snappea /usr/bin/snappea-edit \
+      /usr/share/applications/io.github.hojjatabdollahi.snappea{,.edit}.desktop \
+      /usr/share/metainfo/io.github.hojjatabdollahi.snappea.metainfo.xml \
+      /usr/share/icons/hicolor/scalable/apps/io.github.hojjatabdollahi.snappea.svg \
+      /usr/share/xdg-desktop-portal/portals/snappea.portal \
+      /usr/share/dbus-1/services/io.github.hojjatabdollahi.snappea.service
+    if [[ -d ~/.local/src/snappea/snappea/data/icons/scalable/actions ]]; then
+      for f in ~/.local/src/snappea/snappea/data/icons/scalable/actions/*.svg; do
+        sudo rm -f "/usr/share/icons/hicolor/scalable/actions/${f##*/}"
+      done
+    fi
+    sudo gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null
+    sudo update-desktop-database -q /usr/share/applications 2>/dev/null
+    echo "removed SnapPea"
+  fi
+  rm -rf ~/.local/src/snappea
+  rmdir ~/.local/src 2>/dev/null
+  return 0
+}
+
 # Install paru (AUR helper) if it isn't installed yet
 ensure_paru() {
   command -v paru >/dev/null && return 0
@@ -372,7 +399,12 @@ ensure_paru() {
 aur_install() { ensure_paru && paru -S --needed --noconfirm "$@"; }
 
 # Messages for the summary at the end of the run (tasks run in subshells)
-note() { [[ -n ${NOTES_FILE:-} ]] && printf '%s\n\n' "$*" >> "$NOTES_FILE"; echo "NOTE: $*"; }
+note() { [[ -n ${NOTES_FILE:-} ]] && printf '%s\n' "$*" >> "$NOTES_FILE"; echo "NOTE: $*"; return 0; }
+
+# A task that can only finish from inside the new desktop: say why (in the
+# log) and return 3, which the summary shows as waiting for the next run.
+# Use as: defer "reason"; return
+defer() { echo "LATER: $*"; return 3; }
 
 # =============================================================================
 # Task registry. Tasks run in the order they're registered here, which is the
@@ -457,7 +489,6 @@ EOF
   greetd_at_boot
   [[ -L /etc/dinit.d/boot.d/cosmic-greeter-daemon ]] \
     || sudo ln -sfn ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
-  note "COSMIC's login screen takes over at the next reboot."
 }
 
 task cosmic_polkit cosmic "Password prompts: polkit helper link for cosmic-osd"
@@ -913,25 +944,7 @@ task_plasma_cosmic_leftovers() {
     sudo nmcli connection reload
   fi
 
-  # SnapPea (installed with "just install", so no package tracks it)
-  if [[ -x /usr/bin/snappea || -f /usr/share/applications/io.github.hojjatabdollahi.snappea.desktop ]]; then
-    sudo rm -f /usr/bin/snappea /usr/bin/snappea-edit \
-      /usr/share/applications/io.github.hojjatabdollahi.snappea{,.edit}.desktop \
-      /usr/share/metainfo/io.github.hojjatabdollahi.snappea.metainfo.xml \
-      /usr/share/icons/hicolor/scalable/apps/io.github.hojjatabdollahi.snappea.svg \
-      /usr/share/xdg-desktop-portal/portals/snappea.portal \
-      /usr/share/dbus-1/services/io.github.hojjatabdollahi.snappea.service
-    if [[ -d ~/.local/src/snappea/snappea/data/icons/scalable/actions ]]; then
-      for f in ~/.local/src/snappea/snappea/data/icons/scalable/actions/*.svg; do
-        sudo rm -f "/usr/share/icons/hicolor/scalable/actions/${f##*/}"
-      done
-    fi
-    sudo gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null
-    sudo update-desktop-database -q /usr/share/applications 2>/dev/null
-    echo "removed SnapPea"
-  fi
-  rm -rf ~/.local/src/snappea
-  rmdir ~/.local/src 2>/dev/null
+  remove_snappea
 
   # Portal config SnapPea wrote. portals.conf was a copy of cosmic-portals.conf;
   # left in place it makes the portal skip KDE's file pickers and screenshots.
@@ -971,13 +984,12 @@ task plasma_remove_gnome plasma "Remove GNOME (keeps GNOME Boxes)"
 task_plasma_remove_gnome() {
   # Before COSMIC's packages: tuigreet needs greetd, which that step removes.
   if in_desktop GNOME; then
-    note "Still in GNOME: skipped removing GNOME. Reboot, pick Plasma at the SDDM login screen, and run the toolbox again."
-    return 0
+    defer "you're logged into GNOME; GNOME is removed from inside Plasma"; return
   fi
   mark_explicit gnome-boxes
   remove_gnome gnome-boxes || return 1
   rm -f ~/.config/xdg-desktop-portal/portals.conf.cosmic
-  [[ -n $REMOVED ]] && note "GNOME removed. Apps that kept sign-ins in gnome-keyring (browsers, Nextcloud, gh) will ask you to sign in once; KWallet stores them from now on."
+  [[ -n $REMOVED ]] && note "Apps that kept sign-ins in gnome-keyring (browsers, Nextcloud, gh) will ask you to sign in once more; KWallet keeps them from now on."
   return 0
 }
 
@@ -989,8 +1001,7 @@ task_plasma_remove_cosmic() {
   # and two services claiming org.freedesktop.secrets fight over it. Its data
   # in ~/.local/share/keyrings is kept.
   if in_desktop COSMIC || in_desktop GNOME; then
-    note "Still in ${XDG_CURRENT_DESKTOP}: skipped removing COSMIC. Reboot, pick Plasma at the SDDM login screen, and run the toolbox again."
-    return 0
+    defer "you're logged into ${XDG_CURRENT_DESKTOP}; COSMIC is removed from inside Plasma"; return
   fi
   local cosmic_pkgs p
   cosmic_pkgs=$( { pacman -Qqg cosmic 2>/dev/null; \
@@ -1006,7 +1017,7 @@ task_plasma_remove_cosmic() {
       done
     fi
     drop_orphans
-    note "COSMIC removed. Apps that kept sign-ins in gnome-keyring (browsers, Nextcloud, gh) will ask you to sign in once; KWallet stores them from now on."
+    note "Apps that kept sign-ins in gnome-keyring (browsers, Nextcloud, gh) will ask you to sign in once more; KWallet keeps them from now on."
   fi
   # Config greetd left behind (pacman keeps edited files as .pacsave)
   have_pkg greetd || sudo rm -rf /etc/greetd
@@ -1100,7 +1111,6 @@ EOF
   # Swap SDDM / COSMIC's greeter for greetd + tuigreet at boot
   sudo rm -f /etc/dinit.d/boot.d/cosmic-greeter-daemon
   greetd_at_boot
-  note "The tuigreet login screen takes over at the next reboot: pick GNOME with F3."
 }
 
 task gnome_keyring gnome "Unlock gnome-keyring at login (PAM + session bus)"
@@ -1129,8 +1139,7 @@ task_gnome_settings() {
   # Each is set once, only while it's still at GNOME's default, so anything you
   # change afterwards is kept. Needs a session bus.
   if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} ]]; then
-    note "GNOME settings need a session bus: run the toolbox again from inside GNOME."
-    return 0
+    defer "GNOME settings need a desktop session"; return
   fi
   [[ -n $(dconf read /org/gnome/mutter/center-new-windows) ]] \
     || gsettings set org.gnome.mutter center-new-windows true
@@ -1322,7 +1331,7 @@ EOF
       gsettings set org.gnome.desktop.peripherals.keyboard remember-numlock-state true
       gsettings set org.gnome.desktop.peripherals.keyboard numlock-state true
     else
-      note "GNOME's Num Lock setting needs a session bus: run the toolbox again from inside GNOME."
+      defer "GNOME's Num Lock setting needs a desktop session (the rest is done)"; return
     fi
   fi
   return 0
@@ -1766,7 +1775,8 @@ task_gnome_dash() {
   # A dash that pins neither is left alone
   local browser fav new
   browser=$(default_browser)
-  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} && -n $browser ]] || return 0
+  [[ -n $browser ]] || return 0
+  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] || { defer "the dash can only be changed from a desktop session"; return; }
   fav=$(gsettings get org.gnome.shell favorite-apps 2>/dev/null)
   new=$(sed -e "s/'org\.gnome\.Epiphany\.desktop'/'$browser'/" \
             -e "s/, *'org\.gnome\.Software\.desktop'//; s/'org\.gnome\.Software\.desktop', *//" <<<"$fav")
@@ -1778,8 +1788,7 @@ task cosmic_remove_others cosmic "Remove KDE Plasma and GNOME"
 task_cosmic_remove_others() {
   # Only from outside a Plasma or GNOME session
   if in_desktop KDE || in_desktop GNOME; then
-    note "Still in ${XDG_CURRENT_DESKTOP}: skipped removing KDE and GNOME. Reboot, log into COSMIC, and run the toolbox again."
-    return 0
+    defer "you're logged into ${XDG_CURRENT_DESKTOP}; KDE and GNOME are removed from inside COSMIC"; return
   fi
   local rc=0 portals=~/.config/xdg-desktop-portal/portals.conf
   remove_kde pre-cosmic || rc=1
@@ -1789,21 +1798,19 @@ task_cosmic_remove_others() {
   mark_explicit gnome-keyring seahorse evince file-roller gnome-boxes $(pacman -Qq | grep '^gvfs')
   [[ -f $portals.cosmic && ! -f $portals ]] && mv "$portals.cosmic" "$portals"
   remove_gnome gnome-keyring seahorse evince file-roller gnome-boxes 'gvfs.*' || rc=1
-  (( rc )) && note "KDE or GNOME packages could not be removed (see the pacman errors in the log); their config was left alone. Fix that and run the toolbox again."
   return $rc
 }
 
-task gnome_remove_others gnome "Remove KDE Plasma and COSMIC (keeps Haul and SnapPea)"
+task gnome_remove_others gnome "Remove KDE Plasma, COSMIC and SnapPea (keeps Haul)"
 task_gnome_remove_others() {
   # Only from outside both (log into GNOME first)
   if in_desktop KDE || in_desktop COSMIC; then
-    note "Still in ${XDG_CURRENT_DESKTOP}: skipped removing KDE and COSMIC. Reboot, pick GNOME (F3) at the login screen, and run the toolbox again."
-    return 0
+    defer "you're logged into ${XDG_CURRENT_DESKTOP}; KDE and COSMIC are removed from inside GNOME"; return
   fi
   local rc=0
   remove_kde pre-gnome || rc=1
 
-  # COSMIC. Haul and SnapPea are kept (built from source, not COSMIC packages).
+  # COSMIC. Haul is kept (it works on any desktop); SnapPea goes with COSMIC.
   if ! remove_set $( { pacman -Sgq cosmic 2>/dev/null; printf '%s\n' cosmic-session cosmic-greeter \
         cosmic-icon-theme cosmic-applet-network-plus xdg-desktop-portal-cosmic pop-launcher; } | sort -u ); then
     echo "warning: COSMIC package removal failed; check pacman output above" >&2
@@ -1822,7 +1829,8 @@ task_gnome_remove_others() {
     grep -qs cosmic-connection-editor /usr/local/bin/nm-connection-editor \
       && sudo rm -f /usr/local/bin/nm-connection-editor
   fi
-  (( rc )) && note "KDE or COSMIC packages could not be removed (see the pacman errors in the log); their config was left alone. Fix that and run the toolbox again."
+  # SnapPea is COSMIC's screenshot tool; GNOME has its own
+  remove_snappea
   return $rc
 }
 
@@ -2181,28 +2189,143 @@ run_tasks() {
     rc=$?
     case $rc in
       0) RESULT[$id]=ok;     echo "${c_green}done${c_off}" ;;
+      3) RESULT[$id]=later;  echo "${c_yellow}waits for the next run${c_off}" ;;
       2) RESULT[$id]=fatal;  echo "${c_red}failed: stopping here so nothing builds on a half-done step${c_off}"; break ;;
       *) RESULT[$id]=failed; echo "${c_yellow}finished with errors (exit $rc); carrying on${c_off}" ;;
     esac
   done
 }
 
-# Summary text of the run
-summary() {
-  local id ok=0 failed=0 skipped=0 lines=
+# Results by state: sets SUM_OK (count) and the SUM_LATER, SUM_FAILED and
+# SUM_NOTRUN arrays of task ids
+tally() {
+  local id
+  SUM_OK=0 SUM_LATER=() SUM_FAILED=() SUM_NOTRUN=()
   for id in $(selected_tasks); do
-    case ${RESULT[$id]:-skipped} in
-      ok|dry) ((ok++)); lines+="  [ OK ] ${TASK_LABEL[$id]}"$'\n' ;;
-      failed|fatal) ((failed++)); lines+="  [FAIL] ${TASK_LABEL[$id]}"$'\n' ;;
-      *) ((skipped++)); lines+="  [SKIP] ${TASK_LABEL[$id]}"$'\n' ;;
+    case ${RESULT[$id]:-} in
+      ok|dry) ((SUM_OK++)) ;;
+      later) SUM_LATER+=("$id") ;;
+      failed|fatal) SUM_FAILED+=("$id") ;;
+      *) SUM_NOTRUN+=("$id") ;;
     esac
   done
-  printf '%s\n' "$ok done, $failed failed, $skipped not run."
-  printf '%s\n' "$lines"
-  [[ -s $NOTES_FILE ]] && { echo "Notes:"; cat "$NOTES_FILE"; }
-  echo "If the kernel was updated, reboot. Otherwise log out and back in to pick up new group memberships."
-  [[ -n $LOG_FILE ]] && echo "Full log: $LOG_FILE"
-  (( failed == 0 ))
+  return 0
+}
+
+# Every task and how it went (for the log)
+results_list() {
+  local id tag
+  for id in $(selected_tasks); do
+    case ${RESULT[$id]:-} in
+      ok) tag=" OK  " ;; dry) tag=" DRY " ;; later) tag="LATER" ;; failed|fatal) tag="FAIL " ;; *) tag="SKIP " ;;
+    esac
+    printf '  [%s] %s\n' "$tag" "${TASK_LABEL[$id]}"
+  done
+}
+
+# True when pacman replaced the running kernel (its modules are gone)
+kernel_updated() { [[ ! -d /usr/lib/modules/$(uname -r) ]]; }
+
+# Did this run hand the next boot to a different login screen?
+login_screen_changed() {
+  local id
+  for id in cosmic_greeter gnome_greeter plasma_sddm; do
+    [[ ${RESULT[$id]:-} == ok ]] && return 0
+  done
+  return 1
+}
+
+# How to get to DESKTOP at its login screen
+login_how() {
+  case $1 in
+    gnome)  echo "At the text login screen (tuigreet), press F3, choose GNOME, then log in." ;;
+    cosmic) echo "At the COSMIC login screen, log in (COSMIC is the session)." ;;
+    plasma) echo "At the SDDM login screen, choose Plasma (bottom left), then log in." ;;
+  esac
+}
+
+# The numbered "What to do next" steps
+next_steps() {
+  local self steps=() groups= reboot=0 there=0 d=$DESKTOP
+  self=$(realpath "$0" 2>/dev/null || echo "$0")
+  [[ -s ${NOTES_FILE:-}.groups ]] && groups=$(sort -u "$NOTES_FILE.groups" | paste -sd, | sed 's/,/, /g')
+  [[ -n $d && $(current_desktop) == "$d" ]] && there=1
+
+  if (( ${#SUM_FAILED[@]} )); then
+    local redo=("${SUM_FAILED[@]}" "${SUM_NOTRUN[@]}")
+    steps+=("Some tasks failed. Their errors are in the log: $LOG_FILE
+   Fix the cause, then run those (and any not run) again:
+   $self --only $(IFS=,; echo "${redo[*]}") --yes")
+  fi
+  if (( ${#SUM_LATER[@]} )) || login_screen_changed || kernel_updated; then
+    reboot=1
+  fi
+  if (( reboot )); then
+    if kernel_updated; then
+      steps+=("Reboot (the kernel was updated):  sudo reboot")
+    else
+      steps+=("Reboot:  sudo reboot")
+    fi
+    [[ -n $d ]] && (( ! there )) && steps+=("$(login_how "$d")")
+    if (( ${#SUM_LATER[@]} )); then
+      if [[ -n $d ]]; then
+        steps+=("Open a terminal in ${DESKTOP_NAME[$d]} and finish the migration:
+   $self --desktop $d --no-general --yes")
+      else
+        steps+=("Run the toolbox again to finish:
+   $self --only $(IFS=,; echo "${SUM_LATER[*]}") --yes")
+      fi
+    fi
+  elif [[ -n $groups ]]; then
+    steps+=("Log out and back in, so your new groups ($groups) take effect.")
+  fi
+  (( ${#steps[@]} )) || steps+=("Nothing. You're all set.")
+
+  local i
+  for i in "${!steps[@]}"; do printf ' %d. %s\n' $((i + 1)) "${steps[$i]}"; done
+}
+
+# What the run did and what to do next (shown on screen and in the menus)
+summary() {
+  local id total
+  tally
+  total=$(selected_tasks | wc -l)
+  if [[ -n $DESKTOP ]]; then
+    printf '%s migration: %d of %d tasks done' "${DESKTOP_NAME[$DESKTOP]}" "$SUM_OK" "$total"
+  else
+    printf '%d of %d tasks done' "$SUM_OK" "$total"
+  fi
+  (( ${#SUM_LATER[@]} )) && printf ', %d waiting for the next run' "${#SUM_LATER[@]}"
+  (( ${#SUM_FAILED[@]} )) && printf ', %d failed' "${#SUM_FAILED[@]}"
+  printf '.\n'
+
+  if (( ${#SUM_FAILED[@]} )); then
+    printf '\nFailed:\n'
+    for id in "${SUM_FAILED[@]}"; do printf '  - %s\n' "${TASK_LABEL[$id]}"; done
+  fi
+  if (( ${#SUM_NOTRUN[@]} )); then
+    printf '\nNot run (the run stopped at a failure): %d tasks\n' "${#SUM_NOTRUN[@]}"
+  fi
+  if (( ${#SUM_LATER[@]} )); then
+    if [[ -n $DESKTOP ]]; then
+      printf '\nWaiting until you are logged into %s:\n' "${DESKTOP_NAME[$DESKTOP]}"
+    else
+      printf '\nWaiting for the next run:\n'
+    fi
+    for id in "${SUM_LATER[@]}"; do printf '  - %s\n' "${TASK_LABEL[$id]}"; done
+  fi
+
+  if (( ! DRY_RUN )); then
+    printf '\nWhat to do next:\n'
+    next_steps
+  fi
+
+  if [[ -s ${NOTES_FILE:-} ]]; then
+    printf '\nGood to know:\n'
+    sort -u "$NOTES_FILE" | fold -s -w 74 | sed 's/^/  /'
+  fi
+  [[ -n $LOG_FILE ]] && printf '\nFull log (every task and its output): %s\n' "$LOG_FILE"
+  (( ${#SUM_FAILED[@]} == 0 ))
 }
 
 usage() {
@@ -2320,9 +2443,11 @@ main() {
   fi
 
   run_tasks
-  banner "Summary"
+  banner "Results"
+  results_list
   summary > "$NOTES_FILE.summary"
   rc=$?
+  banner "Summary"
   cat "$NOTES_FILE.summary"
 
   if (( ! DRY_RUN )); then
@@ -2335,7 +2460,7 @@ main() {
       cat "$NOTES_FILE.summary"
     fi
   fi
-  rm -f "$NOTES_FILE" "$NOTES_FILE.summary"
+  rm -f "$NOTES_FILE" "$NOTES_FILE.summary" "$NOTES_FILE.groups"
   return $rc
 }
 

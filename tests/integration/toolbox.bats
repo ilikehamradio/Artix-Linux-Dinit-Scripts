@@ -21,8 +21,8 @@ setup_file() {
   run "$TOOLBOX" --desktop gnome --dry-run
   [ "$status" -eq 0 ]
   [[ $output == *"Install GNOME (gnome-session-sysvinit, no GDM)"* ]]
-  [[ $output == *"Remove KDE Plasma and COSMIC"* ]]
-  [[ $output == *"0 failed"* ]]
+  [[ $output == *"Remove KDE Plasma, COSMIC and SnapPea"* ]]
+  [[ $output == *"GNOME migration: "*" tasks done."* ]]
   ! pacman -Q gnome-shell
 }
 
@@ -36,7 +36,11 @@ setup_file() {
   run "$TOOLBOX" --yes --only "$CHEAP"
   echo "$output"
   [ "$status" -eq 0 ]
-  [[ $output == *"10 done, 0 failed"* ]]
+  [[ $output == *"10 of 10 tasks done."* ]]
+  # The container runs the host's kernel, so it counts as "kernel updated"
+  # (reboot); on a real install it's a log out for the new groups
+  [[ $output == *"Log out and back in, so your new groups (dialout, uucp) take effect."* \
+     || $output == *"Reboot (the kernel was updated)"* ]]
   pacman -Q ufw ufw-dinit starship wget rclone kbd
   grep -q 'dinitctl enable ufw' /tmp/dinitctl.log
   grep -q 'dinitctl enable numlock' /tmp/dinitctl.log

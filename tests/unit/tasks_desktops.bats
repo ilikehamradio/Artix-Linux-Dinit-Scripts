@@ -136,9 +136,10 @@ fake_greetd() {
 @test "cosmic_remove_others waits until you're out of Plasma" {
   XDG_CURRENT_DESKTOP=KDE
   installed plasma-desktop
-  t task_cosmic_remove_others
+  run t task_cosmic_remove_others
+  [ "$status" -eq 3 ]
+  [[ $output == *"KDE and GNOME are removed from inside COSMIC"* ]]
   have_pkg plasma-desktop
-  grep -q "skipped removing KDE and GNOME" "$NOTES_FILE"
 }
 
 @test "cosmic_remove_others removes KDE and GNOME but keeps what COSMIC uses" {
@@ -156,7 +157,7 @@ fake_greetd() {
   FAKE_FAIL_REMOVE=1
   run task_cosmic_remove_others
   [ "$status" -eq 1 ]
-  grep -q "could not be removed" "$NOTES_FILE"
+  [[ $output == *"KDE package removal failed"* ]]
 }
 
 @test "cosmic_defaults sets COSMIC and shared apps" {
@@ -223,7 +224,8 @@ fake_greetd() {
 @test "plasma_remove_gnome waits until you're out of GNOME" {
   XDG_CURRENT_DESKTOP=GNOME
   installed gnome-shell
-  t task_plasma_remove_gnome
+  run t task_plasma_remove_gnome
+  [ "$status" -eq 3 ]
   have_pkg gnome-shell
 }
 
@@ -237,8 +239,10 @@ fake_greetd() {
 
 @test "plasma_remove_cosmic waits until you're out of COSMIC or GNOME" {
   installed cosmic-session
-  XDG_CURRENT_DESKTOP=COSMIC t task_plasma_remove_cosmic
-  XDG_CURRENT_DESKTOP=GNOME t task_plasma_remove_cosmic
+  XDG_CURRENT_DESKTOP=COSMIC run t task_plasma_remove_cosmic
+  [ "$status" -eq 3 ]
+  XDG_CURRENT_DESKTOP=GNOME run t task_plasma_remove_cosmic
+  [ "$status" -eq 3 ]
   have_pkg cosmic-session
 }
 
@@ -384,7 +388,6 @@ fake_greetd() {
   ! grep -q '^service' /etc/greetd/config.toml
   [ "$(stat -c '%U %a' /var/cache/tuigreet)" = "greeter 755" ]
   [ -L /etc/dinit.d/boot.d/greetd ] && [ ! -L /etc/dinit.d/boot.d/sddm ]
-  grep -q "pick GNOME with F3" "$NOTES_FILE"
 }
 
 @test "gnome_greeter leaves a tuigreet config alone" {
@@ -414,7 +417,8 @@ fake_greetd() {
 }
 
 @test "gnome_settings: only defaults are changed, and only with a session bus" {
-  t task_gnome_settings
+  run t task_gnome_settings
+  [ "$status" -eq 3 ]
   not_called "gsettings"
   DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/bus
   t task_gnome_settings
@@ -433,6 +437,13 @@ fake_greetd() {
   grep -q 'zenity --question' "$s"
 }
 
+@test "gnome_dash waits for a desktop session" {
+  FAKE_BROWSER=brave-origin.desktop
+  run t task_gnome_dash
+  [ "$status" -eq 3 ]
+  not_called "gsettings"
+}
+
 @test "gnome_dash swaps Epiphany for the browser and drops Software" {
   DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/bus
   FAKE_BROWSER=brave-origin.desktop
@@ -443,7 +454,8 @@ fake_greetd() {
 
 @test "gnome_remove_others waits until you're out of KDE or COSMIC" {
   installed plasma-desktop
-  XDG_CURRENT_DESKTOP=COSMIC t task_gnome_remove_others
+  XDG_CURRENT_DESKTOP=COSMIC run t task_gnome_remove_others
+  [ "$status" -eq 3 ]
   have_pkg plasma-desktop
 }
 
@@ -455,6 +467,22 @@ fake_greetd() {
   t task_gnome_remove_others
   ! have_pkg cosmic-comp && ! have_pkg sddm
   [ ! -e "$HOME/.config/cosmic" ] && [ ! -e /etc/dinit.d/cosmic-greeter-daemon ]
+}
+
+@test "gnome_remove_others removes SnapPea, even when COSMIC went on an earlier run" {
+  mkdir -p /usr/bin "$HOME/.local/src/snappea"
+  install -m 755 /dev/null /usr/bin/snappea
+  touch /usr/share/applications/io.github.hojjatabdollahi.snappea.desktop
+  t task_gnome_remove_others
+  [ ! -e /usr/bin/snappea ] && [ ! -e /usr/share/applications/io.github.hojjatabdollahi.snappea.desktop ]
+  [ ! -e "$HOME/.local/src" ]
+}
+
+@test "plasma_cosmic_leftovers removes SnapPea" {
+  mkdir -p /usr/bin
+  install -m 755 /dev/null /usr/bin/snappea
+  t task_plasma_cosmic_leftovers
+  [ ! -e /usr/bin/snappea ]
 }
 
 @test "gnome_defaults sets GNOME apps" {

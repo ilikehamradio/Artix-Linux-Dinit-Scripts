@@ -173,7 +173,7 @@ pos() { local i; for i in "${!TASK_IDS[@]}"; do [[ ${TASK_IDS[$i]} == "$1" ]] &&
   [ "${RESULT[t_fatal]}" = fatal ] && [ -z "${RESULT[t_after]:-}" ]
   run summary
   [ "$status" -eq 1 ]
-  [[ $output == *"[FAIL] fatal"* && $output == *"[SKIP] after"* ]]
+  [[ $output == *"Failed:"*"- fatal"* && $output == *"Not run"* ]]
 }
 
 @test "a task runs in a subshell: its exit and cd don't leak" {
@@ -193,6 +193,74 @@ pos() { local i; for i in "${!TASK_IDS[@]}"; do [[ ${TASK_IDS[$i]} == "$1" ]] &&
   [ ! -e "$HOME/ran" ] && [ "${RESULT[t_x]}" = dry ]
 }
 
+@test "a task waiting for the next run (exit 3) is recorded as later, not ok" {
+  task_t_wait() { defer "needs the new desktop"; return; }
+  task t_wait general "waits"
+  SELECTED=([t_wait]=1)
+  t run_tasks
+  [ "${RESULT[t_wait]}" = later ]
+}
+
+summary_for() {
+  # summary_for DESKTOP ID=RESULT...
+  DESKTOP=$1; shift
+  SELECTED=() RESULT=()
+  local kv
+  for kv; do SELECTED[${kv%%=*}]=1; RESULT[${kv%%=*}]=${kv#*=}; done
+  LOG_FILE=/tmp/x.log
+  kernel_updated() { return 1; }
+  run summary
+}
+
+@test "summary after a GNOME migration from COSMIC: reboot, pick GNOME, finish" {
+  XDG_CURRENT_DESKTOP=COSMIC
+  summary_for gnome gnome_desktop=ok gnome_greeter=ok gnome_remove_others=later ufw=ok
+  [ "$status" -eq 0 ]
+  [[ $output == "GNOME migration: 3 of 4 tasks done, 1 waiting for the next run."* ]]
+  [[ $output == *"Waiting until you are logged into GNOME:"*"Remove KDE Plasma, COSMIC and SnapPea"* ]]
+  [[ $output == *" 1. Reboot:  sudo reboot"* ]]
+  [[ $output == *" 2. At the text login screen (tuigreet), press F3, choose GNOME"* ]]
+  [[ $output == *" 3. Open a terminal in GNOME and finish the migration:"*"--desktop gnome --no-general --yes"* ]]
+  # The per-task list stays in the log
+  [[ $output != *"[ OK ]"* ]]
+}
+
+@test "summary when already in the new desktop: no login step" {
+  XDG_CURRENT_DESKTOP=GNOME
+  summary_for gnome gnome_greeter=ok
+  [[ $output == *" 1. Reboot:  sudo reboot"* ]]
+  [[ $output != *"press F3"* ]]
+}
+
+@test "summary with nothing pending says you're set" {
+  summary_for "" ufw=ok wget=ok
+  [[ $output == "2 of 2 tasks done."* ]]
+  [[ $output == *" 1. Nothing. You're all set."* ]]
+}
+
+@test "summary asks for a log out after new groups" {
+  summary_for "" kvm=ok
+  echo libvirt > "$NOTES_FILE.groups"; echo kvm >> "$NOTES_FILE.groups"
+  run summary
+  [[ $output == *"Log out and back in, so your new groups (kvm, libvirt) take effect."* ]]
+}
+
+@test "summary says to reboot after a kernel update" {
+  summary_for "" update=ok
+  kernel_updated() { return 0; }
+  run summary
+  [[ $output == *"Reboot (the kernel was updated)"* ]]
+}
+
+@test "summary after failures: what failed, and the command to redo it" {
+  summary_for "" ufw=failed wget=ok rclone=
+  [ "$status" -eq 1 ]
+  [[ $output == *"1 of 3 tasks done, 1 failed."* ]]
+  [[ $output == *"Failed:"*"UFW firewall"* ]]
+  [[ $output == *"Not run (the run stopped at a failure): 1 tasks"* ]]
+  [[ $output == *"--only ufw,rclone --yes"* ]]
+}
+
 @test "summary lists notes" {
   task_t_ok() { :; }
   task t_ok general "ok"
@@ -200,5 +268,5 @@ pos() { local i; for i in "${!TASK_IDS[@]}"; do [[ ${TASK_IDS[$i]} == "$1" ]] &&
   RESULT=([t_ok]=ok)
   note "reboot please" >/dev/null
   run summary
-  [ "$status" -eq 0 ] && [[ $output == *"1 done, 0 failed"* && $output == *"reboot please"* ]]
+  [ "$status" -eq 0 ] && [[ $output == *"1 of 1 tasks done."* && $output == *"Good to know:"*"reboot please"* ]]
 }

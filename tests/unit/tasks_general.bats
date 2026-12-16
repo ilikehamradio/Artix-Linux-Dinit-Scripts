@@ -125,11 +125,13 @@ setup() { common_setup; }
   called "gsettings set org.gnome.desktop.peripherals.keyboard remember-numlock-state true"
 }
 
-@test "numlock: GNOME without a session bus leaves a note" {
+@test "numlock: GNOME without a session bus waits for the next run (the rest is done)" {
   installed gnome-shell
-  t task_numlock
+  run t task_numlock
+  [ "$status" -eq 3 ]
+  [[ $output == *"LATER: GNOME's Num Lock setting needs a desktop session"* ]]
   not_called "gsettings"
-  grep -q "Num Lock setting needs a session bus" "$NOTES_FILE"
+  [ -f /etc/dinit.d/numlock ]
 }
 
 @test "wacom removes wacomtablet only when installed" {
