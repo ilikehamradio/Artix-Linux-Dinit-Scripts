@@ -457,7 +457,8 @@ EOF
   makepkg -s --noconfirm
   sudo pacman -U --noconfirm "$build"/cosmic-applets-*.pkg.tar.*
   # Restart the panel applets so the fix shows without logging out
-  pkill -f '^/usr/bin/cosmic-applet-' 2>/dev/null || true
+  # The panel starts them as plain "cosmic-applet-*" (no path); it respawns them
+  pkill '^cosmic-applet-' 2>/dev/null || true
 ) || echo "warning: cosmic-applets keyboard backlight fix failed; check output above" >&2
 fi
 
