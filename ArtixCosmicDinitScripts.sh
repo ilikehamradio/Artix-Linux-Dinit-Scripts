@@ -312,6 +312,15 @@ sudo pacman -S --needed --noconfirm base-devel git just jq curl \
   sudo just install
   # Make SnapPea the screenshot portal (writes ~/.config/xdg-desktop-portal/cosmic-portals.conf)
   just install-portal
+  # Without systemd, start-cosmic never exports XDG_CURRENT_DESKTOP to D-Bus
+  # activation, so xdg-desktop-portal starts with no desktop name, skips
+  # cosmic-portals.conf and falls back to gtk (no Screenshot backend), and
+  # cosmic-screenshot / the Print key fails with PortalNotFound.
+  # portals.conf is the fallback the portal reads when no desktop name is set.
+  cp ~/.config/xdg-desktop-portal/cosmic-portals.conf ~/.config/xdg-desktop-portal/portals.conf
+  # Fix the current session's activation environment too (no-op outside a session)
+  dbus-update-activation-environment XDG_CURRENT_DESKTOP=COSMIC XDG_SESSION_DESKTOP=COSMIC \
+    XDG_SESSION_TYPE=wayland 2>/dev/null || true
 ) || echo "warning: SnapPea build/install failed; check output above" >&2
 
 # Paru AUR Helper Installation
