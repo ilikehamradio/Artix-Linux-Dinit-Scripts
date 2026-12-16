@@ -67,6 +67,24 @@ if [[ -f $greetd_pam ]] && ! grep -q pam_gnome_keyring "$greetd_pam"; then
       if (!p) print "password   optional     pam_gnome_keyring.so"
     }' "$greetd_pam.bak" | sudo tee "$greetd_pam" >/dev/null
 fi
+# PAM alone isn't enough: start-cosmic runs "gnome-keyring-daemon --start" before
+# it has a session bus (DBUS_SESSION_BUS_ADDRESS is empty), then makes a private
+# one with dbus-run-session. The daemon only takes the bus address on that first
+# --start, so it never registers org.freedesktop.secrets and every app sees no
+# keyring (gh then reports its stored tokens as invalid). dinit's userspawn
+# already runs a user bus at $XDG_RUNTIME_DIR/bus; point the session at it from
+# the login shell start-cosmic runs first, so the keyring registers there and
+# start-cosmic uses that bus instead of making its own.
+sudo tee /etc/profile.d/dbus-user-bus.sh >/dev/null <<'EOF'
+# Use dinit's per-user D-Bus as the session bus (see ArtixCosmicDinitScripts.sh)
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -n "$XDG_RUNTIME_DIR" ]; then
+  _i=0
+  while [ ! -S "$XDG_RUNTIME_DIR/bus" ] && [ $_i -lt 50 ]; do sleep 0.1; _i=$((_i + 1)); done
+  [ -S "$XDG_RUNTIME_DIR/bus" ] && export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+  unset _i
+fi
+EOF
+
 # A keyring made before this fix (e.g. "Default_Keyring") won't be unlocked by
 # PAM. Rename it to "login" and give it your login password in Seahorse.
 if [[ -d ~/.local/share/keyrings && ! -f ~/.local/share/keyrings/login.keyring ]] \
