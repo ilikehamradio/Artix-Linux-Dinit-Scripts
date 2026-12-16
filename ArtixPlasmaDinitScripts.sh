@@ -1,4 +1,113 @@
-sudo pacman -Syyu --noconfirm
+# --- Additive helpers --------------------------------------------------------
+# Re-running this script on an existing install only does what's missing:
+# packages already installed, services already enabled, files already in place
+# and settings already chosen are left alone.
+
+# Install only the packages that aren't installed yet (groups go to pacman as-is)
+pkg_install() {
+  local missing
+  missing=$(pacman -T "$@" 2>/dev/null)
+  [[ -z $missing ]] || sudo pacman -S --needed --noconfirm $missing
+}
+
+# Install only the Flathub apps that aren't installed yet
+flatpak_install() {
+  local app missing=()
+  for app; do flatpak info "$app" &>/dev/null || missing+=("$app"); done
+  (( ${#missing[@]} )) && sudo flatpak install -y --noninteractive flathub "${missing[@]}"
+  return 0
+}
+
+# put_file [--sudo] [--keep] DEST [MODE] <<'EOF' ... EOF
+# Writes DEST only when it's missing or its content differs. With --keep, a
+# file that already exists is never touched (for config you may have edited).
+# Returns 0 when it wrote the file, 1 when it left it alone.
+put_file() {
+  local run= keep= tmp
+  while [[ $1 == --* ]]; do
+    case $1 in --sudo) run=sudo ;; --keep) keep=1 ;; esac
+    shift
+  done
+  local dest=$1 mode=${2:-644}
+  tmp=$(mktemp)
+  cat > "$tmp"
+  if { [[ -n $keep && -e $dest ]] || cmp -s "$tmp" "$dest"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+  $run install -D -m "$mode" "$tmp" "$dest"
+  rm -f "$tmp"
+  echo "wrote $dest"
+}
+
+# Add a setting under [options] in an ini-style file unless that key is
+# already set (commented-out defaults don't count)
+ensure_option() {
+  local file=$1 line=$2 key=${2%% *}
+  sudo grep -qE "^${key}([[:space:]=]|$)" "$file" 2>/dev/null && return
+  if sudo grep -q '^\[options\]' "$file" 2>/dev/null; then
+    sudo sed -i "/^\[options\]/a $line" "$file"
+  else
+    printf '[options]\n%s\n' "$line" | sudo tee -a "$file" >/dev/null
+  fi
+}
+
+# Add a line to a file unless a line starting with the same key is there
+ensure_line() {
+  local file=$1 line=$2 key=${2%% *}
+  sudo grep -qE "^${key}([[:space:]]|$)" "$file" 2>/dev/null || echo "$line" | sudo tee -a "$file" >/dev/null
+}
+
+# Enable (start at boot) and start a system dinit service, if not already
+enable_svc() {
+  local svc
+  for svc; do
+    [[ -e /etc/dinit.d/boot.d/$svc ]] || sudo dinitctl enable "$svc"
+    sudo dinitctl is-started "$svc" &>/dev/null || sudo dinitctl start "$svc"
+  done
+}
+
+# Add $USER to each group that exists and they're not already in
+add_groups() {
+  local grp
+  for grp; do
+    getent group "$grp" >/dev/null || continue
+    getent group "$grp" | cut -d: -f4 | tr , '\n' | grep -qx "$USER" || sudo usermod -aG "$grp" "$USER"
+  done
+}
+
+# True when a .desktop file of that name is installed (natively or as a Flatpak)
+desktop_exists() {
+  local d
+  for d in ~/.local/share/applications /usr/local/share/applications /usr/share/applications \
+           /var/lib/flatpak/exports/share/applications ~/.local/share/flatpak/exports/share/applications; do
+    [[ -f $d/$1 ]] && return 0
+  done
+  return 1
+}
+
+# mime_default APP TYPE... : set APP as the default for each type that has no
+# default yet, or whose default points at an app that isn't installed any more.
+# A default you picked for an installed app is kept.
+mime_default() {
+  local app=$1 type cur
+  shift
+  desktop_exists "$app" || return 0
+  for type; do
+    # Your own mimeapps.list entry wins; xdg-mime query silently skips a dead one
+    cur=$(awk -F= -v t="$type" '/^\[/ { d = ($0 == "[Default Applications]") } d && $1 == t { print $2; exit }' \
+      "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" 2>/dev/null)
+    [[ -n $cur ]] || cur=$(xdg-mime query default "$type" 2>/dev/null)
+    cur=${cur%%;*}
+    [[ -n $cur ]] && desktop_exists "$cur" && continue
+    xdg-mime default "$app" "$type"
+  done
+}
+# -----------------------------------------------------------------------------
+
+# Bring the system up to date first: installing onto a stale package database
+# is a partial upgrade, which Arch-based systems don't support.
+sudo pacman -Syu --noconfirm
 
 # SDDM display manager, started at boot
 # Install explicitly instead of relying on the ISO, and take over from greetd if
@@ -6,53 +115,53 @@ sudo pacman -Syyu --noconfirm
 # sddm-dinit conflicts with greetd-dinit, and --noconfirm would refuse to swap them.
 sudo rm -f /etc/dinit.d/boot.d/greetd /etc/dinit.d/boot.d/cosmic-greeter-daemon
 pacman -Q greetd-dinit &>/dev/null && sudo pacman -Rdd --noconfirm greetd-dinit
-sudo pacman -S --needed --noconfirm sddm sddm-dinit
+pkg_install sddm sddm-dinit
 [[ -e /etc/dinit.d/boot.d/sddm ]] || sudo dinitctl enable sddm
 
 # Flatpak Framework
-sudo pacman -S --needed --noconfirm flatpak
+pkg_install flatpak
 sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 
 # Install Flatpaks
-sudo flatpak install -y com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.codium io.github.seadve.Kooha com.etlegacy.ETLegacy com.brave.Browser com.github.unrud.VideoDownloader it.mijorus.gearlever com.github.tchx84.Flatseal io.dbeaver.DBeaverCommunity com.spotify.Client com.slack.Slack com.nextcloud.desktopclient.nextcloud com.valvesoftware.Steam net.lutris.Lutris org.signal.Signal
+flatpak_install com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.codium io.github.seadve.Kooha com.etlegacy.ETLegacy com.brave.Browser com.github.unrud.VideoDownloader it.mijorus.gearlever com.github.tchx84.Flatseal io.dbeaver.DBeaverCommunity com.spotify.Client com.slack.Slack com.nextcloud.desktopclient.nextcloud com.valvesoftware.Steam net.lutris.Lutris org.signal.Signal
 
 # Development SDKs and Native Tools
-sudo pacman -S --needed --noconfirm rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 aspnet-targeting-pack jdk-openjdk spectacle libreoffice-fresh system-config-printer traceroute partitionmanager ntfs-3g unzip sshpass vlc vlc-plugins-extra
+pkg_install rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 aspnet-targeting-pack jdk-openjdk spectacle libreoffice-fresh system-config-printer traceroute partitionmanager ntfs-3g unzip sshpass vlc vlc-plugins-extra
 
 #alias for gearlever
 grep -q "alias gearlever=" ~/.bashrc 2>/dev/null || echo "alias gearlever='flatpak run it.mijorus.gearlever'" >> ~/.bashrc
 source ~/.bashrc
 
 # Set default Rust / Cargo
-rustup default stable
+rustup default &>/dev/null || rustup default stable
 
 # Power profile daemon
-sudo pacman -Syu --needed --noconfirm tlp power-profiles-daemon powerdevil power-profiles-daemon-dinit
+pkg_install tlp power-profiles-daemon powerdevil power-profiles-daemon-dinit
 
 # Enable power profile daemon
-sudo dinitctl enable power-profiles-daemon
+enable_svc power-profiles-daemon
 
 # UFW Firewall
-sudo pacman -S --needed --noconfirm ufw ufw-dinit
-sudo dinitctl enable ufw
+pkg_install ufw ufw-dinit
+enable_svc ufw
 
 # Remove wacomtablet safely
-sudo pacman -R --noconfirm wacomtablet 2>/dev/null || true
+pacman -Q wacomtablet &>/dev/null && sudo pacman -R --noconfirm wacomtablet
 
 # OpenVPN support
-sudo pacman -S --needed --noconfirm networkmanager-openvpn
+pkg_install networkmanager-openvpn
 
-# Brave (Flathub explicit sync verification)
-sudo pacman -S --needed --noconfirm wget
-sudo flatpak install -y flathub com.brave.Browser
+# wget (Brave is in the Flatpak list above)
+pkg_install wget
 
 # KVM/QEMU Virtualization Permissions and Tools
-sudo pacman -S --needed --noconfirm spice-gtk spice-vdagent virt-manager gnome-boxes libvirt
-for grp in kvm libvirt wheel storage; do
-  getent group "$grp" >/dev/null && sudo usermod -aG "$grp" "$USER"
-done
+pkg_install spice-gtk spice-vdagent virt-manager gnome-boxes libvirt
+add_groups kvm libvirt wheel storage
 
 #fix retarded Kwin default window placement rules
+# Once only: skipped when placement is already Centered, so tiling layouts you
+# set up afterwards are kept
+[[ $(kreadconfig6 --file kwinrc --group Windows --key Placement 2>/dev/null) == Centered ]] || {
 kwriteconfig6 --file kwinrc --group Windows --key Placement Centered && \
 awk '
   /^\[Tiling/ { skip=1; next }
@@ -61,39 +170,39 @@ awk '
 ' "$HOME/.config/kwinrc" > "$HOME/.config/kwinrc.tmp" && \
 mv "$HOME/.config/kwinrc.tmp" "$HOME/.config/kwinrc" && \
 qdbus6 org.kde.KWin /KWin reconfigure
+}
 
 # Printing
 # CUPS discovers IPP printers over Avahi. ipp-usb's udev rule starts itself
 # when a USB printer is plugged in. cups-browsed, which creates the permanent
 # queues Mint shows in the printer list, is installed after paru.
-sudo pacman -S --needed --noconfirm \
+pkg_install \
   cups cups-dinit cups-filters ghostscript \
   avahi avahi-dinit nss-mdns \
   print-manager cups-pk-helper \
   ipp-usb
-sudo dinitctl enable avahi-daemon
-sudo dinitctl enable cupsd
-sudo dinitctl start avahi-daemon
-sudo dinitctl start cupsd
+enable_svc avahi-daemon cupsd
 grep -q "mdns_minimal" /etc/nsswitch.conf || sudo sed -i 's/hosts: \(.*\)dns/hosts: \1mdns_minimal [NOTFOUND=return] dns/' /etc/nsswitch.conf
-getent group lp >/dev/null && sudo usermod -aG lp "$USER"
+add_groups lp
 
 #Syncthing & Syncthingy
-sudo pacman -S --needed --noconfirm syncthing-dinit syncthing && sudo flatpak install -y syncthingy
+pkg_install syncthing-dinit syncthing && flatpak_install com.github.zocker_160.SyncThingy
 
 # Online account integration
-sudo pacman -S --needed --noconfirm kio-gdrive kaccounts-integration kaccounts-providers
+pkg_install kio-gdrive kaccounts-integration kaccounts-providers
 
 # appimagetool support
 # Continues on individual failures; does not abort the parent script.
+# Skipped when appimagetool is already installed.
+[[ -x /usr/local/lib/appimagetool/appimagetool.AppImage && -x /usr/local/bin/appimagetool ]] ||
 (
   _ok=0
   _fail() { echo "warning: $*" >&2; _ok=1; }
 
-  sudo pacman -S --needed --noconfirm squashfs-tools fuse2 fuse3 curl \
+  pkg_install squashfs-tools fuse2 fuse3 curl \
     || _fail "pacman could not install squashfs-tools/fuse2/fuse3/curl"
 
-  echo fuse | sudo tee /etc/modules-load.d/fuse.conf >/dev/null \
+  [[ -f /etc/modules-load.d/fuse.conf ]] || echo fuse | sudo tee /etc/modules-load.d/fuse.conf >/dev/null \
     || _fail "could not write /etc/modules-load.d/fuse.conf"
   sudo modprobe fuse \
     || _fail "modprobe fuse failed (continuing; wrapper uses APPIMAGE_EXTRACT_AND_RUN)"
@@ -146,16 +255,17 @@ EOF
 )
 
 #chronyd for system clock
-sudo pacman -S --needed chrony chrony-dinit \
-  && sudo dinitctl enable chronyd \
-  && sudo dinitctl start chronyd \
-  && sleep 2 \
-  && sudo chronyc burst 4/4 \
-  && sudo chronyc makestep \
-  && chronyc tracking
+pkg_install chrony chrony-dinit
+if [[ ! -e /etc/dinit.d/boot.d/chronyd ]]; then
+  enable_svc chronyd \
+    && sleep 2 \
+    && sudo chronyc burst 4/4 \
+    && sudo chronyc makestep \
+    && chronyc tracking
+fi
 
 # ProtonDrive rclone engine support
-sudo pacman -S --needed --noconfirm rclone
+pkg_install rclone
 
 # KDE Kioworker Removable Device Preview Bug workaround
 if command -v kwriteconfig6 &>/dev/null; then
@@ -176,9 +286,8 @@ kwriteconfig6 --file kdeglobals --group KDE --key ShowDeleteCommand true
 
 # Dolphin: "Shred (secure delete)" right-click action for files
 # Note: shred can't reliably destroy data on SSDs or copy-on-write filesystems (btrfs/ZFS).
-sudo pacman -S --needed --noconfirm kdialog
-mkdir -p ~/.local/share/kio/servicemenus
-cat > ~/.local/share/kio/servicemenus/shred-secure.desktop << 'EOF'
+pkg_install kdialog
+put_file ~/.local/share/kio/servicemenus/shred-secure.desktop 755 << 'EOF'
 [Desktop Entry]
 Type=Service
 MimeType=all/allfiles;
@@ -189,22 +298,21 @@ Name=Shred (secure delete)
 Icon=edit-delete-shred
 Exec=sh -c 'kdialog --warningcontinuecancel "Shred $# file(s)? This cannot be undone." && shred -u -z -n 3 "$@"' _ %F
 EOF
-chmod +x ~/.local/share/kio/servicemenus/shred-secure.desktop
 
 # Ollama local AI deployment
 # Vulkan plus the iGPU flag. Ollama finds the 780M and skips it unless both are set.
 # User dinit reads ~/.config/dinit.d before /etc/dinit.d/user, so both copies are installed.
-curl -fsSL https://ollama.com/install.sh | sh
+command -v ollama >/dev/null || curl -fsSL https://ollama.com/install.sh | sh
 
 cfg="${XDG_CONFIG_HOME:-$HOME/.config}/dinit.d"
 mkdir -p "$cfg/boot.d"
 
-sudo mkdir -p /etc/dinit.d/user
-sudo tee /etc/dinit.d/user/ollama.env >/dev/null <<'EOF'
+ollama_changed=
+put_file --sudo /etc/dinit.d/user/ollama.env <<'EOF' && ollama_changed=1
 OLLAMA_VULKAN=1
 OLLAMA_IGPU_ENABLE=1
 EOF
-sudo tee /etc/dinit.d/user/ollama >/dev/null <<'EOF'
+put_file --sudo /etc/dinit.d/user/ollama <<'EOF' && ollama_changed=1
 type            = process
 command         = /usr/bin/env OLLAMA_VULKAN=1 OLLAMA_IGPU_ENABLE=1 /usr/local/bin/ollama serve
 env-file        = ollama.env
@@ -213,11 +321,11 @@ smooth-recovery = true
 log-type        = buffer
 EOF
 
-cat > "$cfg/ollama.env" <<'EOF'
+put_file "$cfg/ollama.env" <<'EOF' && ollama_changed=1
 OLLAMA_VULKAN=1
 OLLAMA_IGPU_ENABLE=1
 EOF
-cat > "$cfg/ollama" <<'EOF'
+put_file "$cfg/ollama" <<'EOF' && ollama_changed=1
 type            = process
 command         = /usr/bin/env OLLAMA_VULKAN=1 OLLAMA_IGPU_ENABLE=1 /usr/local/bin/ollama serve
 env-file        = ollama.env
@@ -225,9 +333,10 @@ restart         = false
 smooth-recovery = true
 log-type        = buffer
 EOF
-ln -sfn ../ollama "$cfg/boot.d/ollama"
+[[ -L $cfg/boot.d/ollama ]] || ln -sfn ../ollama "$cfg/boot.d/ollama"
 
-if dinitctl status ollama >/dev/null 2>&1; then
+# Reload the running service only when its files changed
+if [[ -n $ollama_changed ]] && dinitctl status ollama >/dev/null 2>&1; then
   dinitctl rm-dep waits-for boot ollama 2>/dev/null || true
   dinitctl stop ollama || true
   dinitctl unload ollama || true
@@ -236,30 +345,28 @@ if dinitctl status ollama >/dev/null 2>&1; then
 fi
 
 # Virtualbox deployment
-sudo pacman -Syu --needed --noconfirm virtualbox \
+pkg_install virtualbox \
   $([[ $(uname -r) == *"-arch"* ]] && echo "virtualbox-host-modules-arch" || echo "virtualbox-host-dkms linux-headers")
-sudo modprobe vboxdrv vboxnetadp vboxnetflt || true
-sudo mkdir -p /etc/modules-load.d
-echo -e "vboxdrv\nvboxnetadp\nvboxnetflt" | sudo tee /etc/modules-load.d/virtualbox.conf
-sudo gpasswd -a "$USER" vboxusers
+lsmod | grep -q "^vboxdrv " || sudo modprobe vboxdrv vboxnetadp vboxnetflt || true
+printf 'vboxdrv\nvboxnetadp\nvboxnetflt\n' | put_file --sudo /etc/modules-load.d/virtualbox.conf
+add_groups vboxusers
 
-# Set default text editor mappings to Kate
-xdg-mime default org.kde.kate.desktop text/plain
-xdg-mime default org.kde.kate.desktop application/x-zerosize
-xdg-mime default org.kde.kate.desktop text/markdown
+# Kate as the text editor, for types with no working default yet
+mime_default org.kde.kate.desktop text/plain application/x-zerosize text/markdown
 
 # Paru AUR Helper Installation
-sudo pacman -S --needed --noconfirm base-devel git
-rm -rf /tmp/paru && mkdir -p /tmp/paru
-git clone https://aur.archlinux.org/paru.git /tmp/paru
-cd /tmp/paru
-makepkg -si --noconfirm
-cd ~ && rm -rf /tmp/paru
+pkg_install base-devel git
+if ! command -v paru >/dev/null; then
+  rm -rf /tmp/paru && mkdir -p /tmp/paru
+  git clone https://aur.archlinux.org/paru.git /tmp/paru
+  (cd /tmp/paru && makepkg -si --noconfirm)
+  rm -rf /tmp/paru
+fi
 
 # Mint-style automatic network printer queues
-paru -S --needed --noconfirm cups-browsed-git
+pacman -Q cups-browsed-git &>/dev/null || paru -S --needed --noconfirm cups-browsed-git
 
-sudo tee /etc/dinit.d/cups-browsed >/dev/null <<'EOF'
+put_file --sudo /etc/dinit.d/cups-browsed <<'EOF'
 type            = process
 command         = /usr/bin/cups-browsed
 depends-on      = cupsd
@@ -268,41 +375,33 @@ waits-for       = network.target
 smooth-recovery = true
 EOF
 
-sudo tee /etc/cups/cups-browsed.conf >/dev/null <<'EOF'
-BrowseRemoteProtocols dnssd
-CreateIPPPrinterQueues All
-EOF
+# Add these settings unless the conf already sets them
+ensure_line /etc/cups/cups-browsed.conf "BrowseRemoteProtocols dnssd"
+ensure_line /etc/cups/cups-browsed.conf "CreateIPPPrinterQueues All"
 
-sudo dinitctl enable cups-browsed
-sudo dinitctl start cups-browsed
+enable_svc cups-browsed
 
 # Paru optimization — native chroot build support via artools isolation shims
-sudo pacman -S --needed --noconfirm artools-pkg
-sudo ln -sf /usr/bin/mkchrootpkg /usr/local/bin/makechrootpkg
-sudo ln -sf /usr/bin/mkchroot /usr/local/bin/mkarchroot
-sudo ln -sf /usr/bin/chroot-run /usr/local/bin/arch-nspawn
+pkg_install artools-pkg
+[[ -e /usr/local/bin/makechrootpkg ]] || sudo ln -sf /usr/bin/mkchrootpkg /usr/local/bin/makechrootpkg
+[[ -e /usr/local/bin/mkarchroot ]] || sudo ln -sf /usr/bin/mkchroot /usr/local/bin/mkarchroot
+[[ -e /usr/local/bin/arch-nspawn ]] || sudo ln -sf /usr/bin/chroot-run /usr/local/bin/arch-nspawn
 
-sudo tee /etc/paru.conf > /dev/null << 'EOF'
-[options]
-PgpFetch
-Devel
-Provides
-DevelSuffixes = -git -cvs -svn -bzr -darcs -always -hg -fossil
-UseAsk
-SaveChanges
-CleanAfter
-UpgradeMenu
-Chroot
-EOF
+# Add each paru option under [options] unless paru.conf already sets it
+for opt in PgpFetch Devel Provides "DevelSuffixes = -git -cvs -svn -bzr -darcs -always -hg -fossil" \
+           UseAsk SaveChanges CleanAfter UpgradeMenu Chroot; do
+  ensure_option /etc/paru.conf "$opt"
+done
 
 # Shell Theming via Starship Prompt engine
-sudo pacman -S --needed --noconfirm starship
+pkg_install starship
 mkdir -p ~/.config
 
 # Prevent duplicate starship init hooks if script runs multiple times
 grep -q "starship init bash" ~/.bashrc || echo 'eval "$(starship init bash)"' >> ~/.bashrc
 
-cat > ~/.config/starship.toml << 'EOF'
+# Only written if you have no starship.toml yet, so your edits are kept
+put_file --keep ~/.config/starship.toml << 'EOF'
 "$schema" = 'https://starship.rs/config-schema.json'
 format = """
 ┌─$username$hostname$directory$git_branch$git_status$rust$python$nodejs$java$package
@@ -386,18 +485,16 @@ sudo grep -q "^$USER[[:space:]]\+hard[[:space:]]\+nofile[[:space:]]\+524288$" /e
 
 #flatpak steam symlink
 mkdir -p ~/Games/Steam
-ln -sfn ~/.var/app/com.valvesoftware.Steam/.steam/steam/steamapps/common ~/Games/Steam
+[[ -L ~/Games/Steam/common ]] || ln -sfn ~/.var/app/com.valvesoftware.Steam/.steam/steam/steamapps/common ~/Games/Steam
 
-sudo groupadd dialout || true
-sudo groupadd uucp || true
-sudo usermod -aG dialout "$USER"
-sudo usermod -aG uucp "$USER"
+for grp in dialout uucp; do getent group "$grp" >/dev/null || sudo groupadd "$grp"; done
+add_groups dialout uucp
 
 #PAM fix
 # KDE lock screen: kscreenlocker cancels PAM on suspend/resume and pam_faillock
 # treats that as real failed logins (instant "Failed login", multi-minute lockouts).
 # Override only the lock-screen stack; SDDM/console/sudo keep system-auth faillock.
-sudo tee /etc/pam.d/kde > /dev/null << 'EOF'
+put_file --sudo /etc/pam.d/kde << 'EOF'
 #%PAM-1.0
 auth required pam_shells.so
 auth requisite pam_nologin.so

@@ -5,10 +5,119 @@
 # out from under a running session can kill the terminal mid-pacman). Reboot,
 # log into COSMIC, and run this script again to finish. Re-running is safe.
 
-sudo pacman -Syyu --noconfirm
+# --- Additive helpers --------------------------------------------------------
+# Re-running this script on an existing install only does what's missing:
+# packages already installed, services already enabled, files already in place
+# and settings already chosen are left alone.
+
+# Install only the packages that aren't installed yet (groups go to pacman as-is)
+pkg_install() {
+  local missing
+  missing=$(pacman -T "$@" 2>/dev/null)
+  [[ -z $missing ]] || sudo pacman -S --needed --noconfirm $missing
+}
+
+# Install only the Flathub apps that aren't installed yet
+flatpak_install() {
+  local app missing=()
+  for app; do flatpak info "$app" &>/dev/null || missing+=("$app"); done
+  (( ${#missing[@]} )) && sudo flatpak install -y --noninteractive flathub "${missing[@]}"
+  return 0
+}
+
+# put_file [--sudo] [--keep] DEST [MODE] <<'EOF' ... EOF
+# Writes DEST only when it's missing or its content differs. With --keep, a
+# file that already exists is never touched (for config you may have edited).
+# Returns 0 when it wrote the file, 1 when it left it alone.
+put_file() {
+  local run= keep= tmp
+  while [[ $1 == --* ]]; do
+    case $1 in --sudo) run=sudo ;; --keep) keep=1 ;; esac
+    shift
+  done
+  local dest=$1 mode=${2:-644}
+  tmp=$(mktemp)
+  cat > "$tmp"
+  if { [[ -n $keep && -e $dest ]] || cmp -s "$tmp" "$dest"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+  $run install -D -m "$mode" "$tmp" "$dest"
+  rm -f "$tmp"
+  echo "wrote $dest"
+}
+
+# Add a setting under [options] in an ini-style file unless that key is
+# already set (commented-out defaults don't count)
+ensure_option() {
+  local file=$1 line=$2 key=${2%% *}
+  sudo grep -qE "^${key}([[:space:]=]|$)" "$file" 2>/dev/null && return
+  if sudo grep -q '^\[options\]' "$file" 2>/dev/null; then
+    sudo sed -i "/^\[options\]/a $line" "$file"
+  else
+    printf '[options]\n%s\n' "$line" | sudo tee -a "$file" >/dev/null
+  fi
+}
+
+# Add a line to a file unless a line starting with the same key is there
+ensure_line() {
+  local file=$1 line=$2 key=${2%% *}
+  sudo grep -qE "^${key}([[:space:]]|$)" "$file" 2>/dev/null || echo "$line" | sudo tee -a "$file" >/dev/null
+}
+
+# Enable (start at boot) and start a system dinit service, if not already
+enable_svc() {
+  local svc
+  for svc; do
+    [[ -e /etc/dinit.d/boot.d/$svc ]] || sudo dinitctl enable "$svc"
+    sudo dinitctl is-started "$svc" &>/dev/null || sudo dinitctl start "$svc"
+  done
+}
+
+# Add $USER to each group that exists and they're not already in
+add_groups() {
+  local grp
+  for grp; do
+    getent group "$grp" >/dev/null || continue
+    getent group "$grp" | cut -d: -f4 | tr , '\n' | grep -qx "$USER" || sudo usermod -aG "$grp" "$USER"
+  done
+}
+
+# True when a .desktop file of that name is installed (natively or as a Flatpak)
+desktop_exists() {
+  local d
+  for d in ~/.local/share/applications /usr/local/share/applications /usr/share/applications \
+           /var/lib/flatpak/exports/share/applications ~/.local/share/flatpak/exports/share/applications; do
+    [[ -f $d/$1 ]] && return 0
+  done
+  return 1
+}
+
+# mime_default APP TYPE... : set APP as the default for each type that has no
+# default yet, or whose default points at an app that isn't installed any more.
+# A default you picked for an installed app is kept.
+mime_default() {
+  local app=$1 type cur
+  shift
+  desktop_exists "$app" || return 0
+  for type; do
+    # Your own mimeapps.list entry wins; xdg-mime query silently skips a dead one
+    cur=$(awk -F= -v t="$type" '/^\[/ { d = ($0 == "[Default Applications]") } d && $1 == t { print $2; exit }' \
+      "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" 2>/dev/null)
+    [[ -n $cur ]] || cur=$(xdg-mime query default "$type" 2>/dev/null)
+    cur=${cur%%;*}
+    [[ -n $cur ]] && desktop_exists "$cur" && continue
+    xdg-mime default "$app" "$type"
+  done
+}
+# -----------------------------------------------------------------------------
+
+# Bring the system up to date first: installing onto a stale package database
+# is a partial upgrade, which Arch-based systems don't support.
+sudo pacman -Syu --noconfirm
 
 # COSMIC desktop (from Artix's galaxy repo, no Arch repos needed)
-sudo pacman -S --needed --noconfirm cosmic cosmic-session gnome-keyring
+pkg_install cosmic cosmic-session gnome-keyring
 
 # Back up ~/.config once before COSMIC writes its own settings
 [[ -d ~/.config.pre-cosmic ]] || cp -a ~/.config ~/.config.pre-cosmic
@@ -18,7 +127,7 @@ sudo pacman -S --needed --noconfirm cosmic cosmic-session gnome-keyring
 # --noconfirm answers "no" to removing it, so the install silently fails and the
 # machine boots with no display manager. Remove sddm-dinit first.
 pacman -Q sddm-dinit &>/dev/null && sudo pacman -Rdd --noconfirm sddm-dinit
-sudo pacman -S --needed --noconfirm greetd greetd-dinit cosmic-greeter
+pkg_install greetd greetd-dinit cosmic-greeter
 if [[ ! -f /etc/dinit.d/greetd ]]; then
   echo "ERROR: greetd-dinit did not install; leaving the current display manager alone." >&2
   exit 1
@@ -27,19 +136,19 @@ if ! grep -q 'cosmic-greeter-start' /etc/greetd/config.toml 2>/dev/null; then
   [[ -f /etc/greetd/config.toml ]] && sudo cp /etc/greetd/config.toml /etc/greetd/config.toml.bak
   sudo cp /etc/greetd/cosmic-greeter.toml /etc/greetd/config.toml
 fi
-sudo sed -i 's/^vt = .*/vt = 7/' /etc/greetd/config.toml
+grep -q '^vt = 7$' /etc/greetd/config.toml || sudo sed -i 's/^vt = .*/vt = 7/' /etc/greetd/config.toml
 
 # COSMIC's login helper has no dinit service, so add one
-sudo tee /etc/dinit.d/cosmic-greeter-daemon >/dev/null <<'EOF'
+put_file --sudo /etc/dinit.d/cosmic-greeter-daemon <<'EOF'
 type = process
 command = /usr/bin/cosmic-greeter-daemon
 depends-on = dbus
 EOF
 
 # Swap SDDM for greetd at boot (takes effect on reboot)
-sudo rm -f /etc/dinit.d/boot.d/sddm
-sudo ln -sfn ../greetd /etc/dinit.d/boot.d/greetd
-sudo ln -sfn ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
+[[ -e /etc/dinit.d/boot.d/sddm ]] && sudo rm -f /etc/dinit.d/boot.d/sddm
+[[ -L /etc/dinit.d/boot.d/greetd ]] || sudo ln -sfn ../greetd /etc/dinit.d/boot.d/greetd
+[[ -L /etc/dinit.d/boot.d/cosmic-greeter-daemon ]] || sudo ln -sfn ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
 
 # Unlock gnome-keyring at login so apps like Nextcloud, Brave and gh stay
 # signed in after a reboot. Without systemd nothing starts or unlocks the
@@ -47,7 +156,7 @@ sudo ln -sfn ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
 # secret, and the app treats that as being signed out. greetd runs PAM under
 # the service named in its config (cosmic-greeter uses "login"), and
 # pam_gnome_keyring unlocks the keyring named "login" with your login password.
-sudo pacman -S --needed --noconfirm seahorse
+pkg_install seahorse
 greetd_pam=$(sed -n 's/^[[:space:]]*service[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /etc/greetd/config.toml | head -1)
 greetd_pam=/etc/pam.d/${greetd_pam:-greetd}
 if [[ -f $greetd_pam ]] && ! grep -q pam_gnome_keyring "$greetd_pam"; then
@@ -75,7 +184,7 @@ fi
 # already runs a user bus at $XDG_RUNTIME_DIR/bus; point the session at it from
 # the login shell start-cosmic runs first, so the keyring registers there and
 # start-cosmic uses that bus instead of making its own.
-sudo tee /etc/profile.d/dbus-user-bus.sh >/dev/null <<'EOF'
+put_file --sudo /etc/profile.d/dbus-user-bus.sh <<'EOF'
 # Use dinit's per-user D-Bus as the session bus (see ArtixCosmicDinitScripts.sh)
 if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -n "$XDG_RUNTIME_DIR" ]; then
   _i=0
@@ -96,36 +205,36 @@ if [[ -d ~/.local/share/keyrings && ! -f ~/.local/share/keyrings/login.keyring ]
 fi
 
 # Flatpak Framework
-sudo pacman -S --needed --noconfirm flatpak
+pkg_install flatpak
 sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 # COSMIC Store applets/extras
 flatpak remote-add --if-not-exists --user cosmic https://apt.pop-os.org/cosmic/cosmic.flatpakrepo
 
 # Install Flatpaks
-sudo flatpak install -y com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.codium io.github.seadve.Kooha com.etlegacy.ETLegacy com.brave.Browser com.github.unrud.VideoDownloader it.mijorus.gearlever com.github.tchx84.Flatseal io.dbeaver.DBeaverCommunity com.spotify.Client com.slack.Slack com.nextcloud.desktopclient.nextcloud com.valvesoftware.Steam net.lutris.Lutris org.signal.Signal
+flatpak_install com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.codium io.github.seadve.Kooha com.etlegacy.ETLegacy com.brave.Browser com.github.unrud.VideoDownloader it.mijorus.gearlever com.github.tchx84.Flatseal io.dbeaver.DBeaverCommunity com.spotify.Client com.slack.Slack com.nextcloud.desktopclient.nextcloud com.valvesoftware.Steam net.lutris.Lutris org.signal.Signal
 
 # Development SDKs and Native Tools
-sudo pacman -S --needed --noconfirm rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 aspnet-targeting-pack jdk-openjdk libreoffice-fresh system-config-printer traceroute gparted ntfs-3g unzip sshpass vlc vlc-plugins-extra evince file-roller 7zip unrar
+pkg_install rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 aspnet-targeting-pack jdk-openjdk libreoffice-fresh system-config-printer traceroute gparted ntfs-3g unzip sshpass vlc vlc-plugins-extra evince file-roller 7zip unrar
 
 #alias for gearlever
 grep -q "alias gearlever=" ~/.bashrc 2>/dev/null || echo "alias gearlever='flatpak run it.mijorus.gearlever'" >> ~/.bashrc
 source ~/.bashrc
 
 # Set default Rust / Cargo
-rustup default stable
+rustup default &>/dev/null || rustup default stable
 
 # Power profile daemon
-sudo pacman -Syu --needed --noconfirm tlp power-profiles-daemon power-profiles-daemon-dinit
+pkg_install tlp power-profiles-daemon power-profiles-daemon-dinit
 
 # Enable power profile daemon
-sudo dinitctl enable power-profiles-daemon
+enable_svc power-profiles-daemon
 
 # Remember screen brightness across reboots
 # dinit has no systemd-backlight equivalent and COSMIC doesn't restore it, so the
 # panel comes up at the firmware default every boot. Save at shutdown, restore at
 # boot, never below 5% so the screen can't come up black.
-sudo install -d /usr/local/lib /var/lib/backlight
-sudo tee /usr/local/lib/backlight-state >/dev/null <<'EOF'
+sudo install -d /var/lib/backlight
+put_file --sudo /usr/local/lib/backlight-state 755 <<'EOF'
 #!/bin/sh
 # usage: backlight-state save|restore
 dir=/var/lib/backlight
@@ -145,64 +254,60 @@ for dev in /sys/class/backlight/*; do
 done
 exit 0
 EOF
-sudo chmod 755 /usr/local/lib/backlight-state
-sudo tee /etc/dinit.d/backlight >/dev/null <<'EOF'
+put_file --sudo /etc/dinit.d/backlight <<'EOF'
 type         = scripted
 command      = /usr/local/lib/backlight-state restore
 stop-command = /usr/local/lib/backlight-state save
 EOF
-sudo /usr/local/lib/backlight-state save
+# Seed with the current level the first time only
+compgen -G '/var/lib/backlight/*' >/dev/null || sudo /usr/local/lib/backlight-state save
 [[ -e /etc/dinit.d/boot.d/backlight ]] || sudo dinitctl enable backlight
 
 # UFW Firewall
-sudo pacman -S --needed --noconfirm ufw ufw-dinit
-sudo dinitctl enable ufw
+pkg_install ufw ufw-dinit
+enable_svc ufw
 
 # Remove wacomtablet safely
-sudo pacman -R --noconfirm wacomtablet 2>/dev/null || true
+pacman -Q wacomtablet &>/dev/null && sudo pacman -R --noconfirm wacomtablet
 
 # OpenVPN support
-sudo pacman -S --needed --noconfirm networkmanager-openvpn
+pkg_install networkmanager-openvpn
 
-# Brave (Flathub explicit sync verification)
-sudo pacman -S --needed --noconfirm wget
-sudo flatpak install -y flathub com.brave.Browser
+# wget (Brave is in the Flatpak list above)
+pkg_install wget
 
 # KVM/QEMU Virtualization Permissions and Tools
-sudo pacman -S --needed --noconfirm spice-gtk spice-vdagent virt-manager gnome-boxes libvirt
-for grp in kvm libvirt wheel storage; do
-  getent group "$grp" >/dev/null && sudo usermod -aG "$grp" "$USER"
-done
+pkg_install spice-gtk spice-vdagent virt-manager gnome-boxes libvirt
+add_groups kvm libvirt wheel storage
 
 # Printing
 # CUPS discovers IPP printers over Avahi. ipp-usb's udev rule starts itself
 # when a USB printer is plugged in. cups-browsed, which creates the permanent
 # queues Mint shows in the printer list, is installed after paru.
-sudo pacman -S --needed --noconfirm \
+pkg_install \
   cups cups-dinit cups-filters ghostscript \
   avahi avahi-dinit nss-mdns \
   cups-pk-helper \
   ipp-usb
-sudo dinitctl enable avahi-daemon
-sudo dinitctl enable cupsd
-sudo dinitctl start avahi-daemon
-sudo dinitctl start cupsd
+enable_svc avahi-daemon cupsd
 grep -q "mdns_minimal" /etc/nsswitch.conf || sudo sed -i 's/hosts: \(.*\)dns/hosts: \1mdns_minimal [NOTFOUND=return] dns/' /etc/nsswitch.conf
-getent group lp >/dev/null && sudo usermod -aG lp "$USER"
+add_groups lp
 
 #Syncthing & Syncthingy
-sudo pacman -S --needed --noconfirm syncthing-dinit syncthing && sudo flatpak install -y syncthingy
+pkg_install syncthing-dinit syncthing && flatpak_install com.github.zocker_160.SyncThingy
 
 # appimagetool support
 # Continues on individual failures; does not abort the parent script.
+# Skipped when appimagetool is already installed.
+[[ -x /usr/local/lib/appimagetool/appimagetool.AppImage && -x /usr/local/bin/appimagetool ]] ||
 (
   _ok=0
   _fail() { echo "warning: $*" >&2; _ok=1; }
 
-  sudo pacman -S --needed --noconfirm squashfs-tools fuse2 fuse3 curl \
+  pkg_install squashfs-tools fuse2 fuse3 curl \
     || _fail "pacman could not install squashfs-tools/fuse2/fuse3/curl"
 
-  echo fuse | sudo tee /etc/modules-load.d/fuse.conf >/dev/null \
+  [[ -f /etc/modules-load.d/fuse.conf ]] || echo fuse | sudo tee /etc/modules-load.d/fuse.conf >/dev/null \
     || _fail "could not write /etc/modules-load.d/fuse.conf"
   sudo modprobe fuse \
     || _fail "modprobe fuse failed (continuing; wrapper uses APPIMAGE_EXTRACT_AND_RUN)"
@@ -255,31 +360,32 @@ EOF
 )
 
 #chronyd for system clock
-sudo pacman -S --needed chrony chrony-dinit \
-  && sudo dinitctl enable chronyd \
-  && sudo dinitctl start chronyd \
-  && sleep 2 \
-  && sudo chronyc burst 4/4 \
-  && sudo chronyc makestep \
-  && chronyc tracking
+pkg_install chrony chrony-dinit
+if [[ ! -e /etc/dinit.d/boot.d/chronyd ]]; then
+  enable_svc chronyd \
+    && sleep 2 \
+    && sudo chronyc burst 4/4 \
+    && sudo chronyc makestep \
+    && chronyc tracking
+fi
 
 # ProtonDrive rclone engine support
-sudo pacman -S --needed --noconfirm rclone
+pkg_install rclone
 
 # Ollama local AI deployment
 # Vulkan plus the iGPU flag. Ollama finds the 780M and skips it unless both are set.
 # User dinit reads ~/.config/dinit.d before /etc/dinit.d/user, so both copies are installed.
-curl -fsSL https://ollama.com/install.sh | sh
+command -v ollama >/dev/null || curl -fsSL https://ollama.com/install.sh | sh
 
 cfg="${XDG_CONFIG_HOME:-$HOME/.config}/dinit.d"
 mkdir -p "$cfg/boot.d"
 
-sudo mkdir -p /etc/dinit.d/user
-sudo tee /etc/dinit.d/user/ollama.env >/dev/null <<'EOF'
+ollama_changed=
+put_file --sudo /etc/dinit.d/user/ollama.env <<'EOF' && ollama_changed=1
 OLLAMA_VULKAN=1
 OLLAMA_IGPU_ENABLE=1
 EOF
-sudo tee /etc/dinit.d/user/ollama >/dev/null <<'EOF'
+put_file --sudo /etc/dinit.d/user/ollama <<'EOF' && ollama_changed=1
 type            = process
 command         = /usr/bin/env OLLAMA_VULKAN=1 OLLAMA_IGPU_ENABLE=1 /usr/local/bin/ollama serve
 env-file        = ollama.env
@@ -288,11 +394,11 @@ smooth-recovery = true
 log-type        = buffer
 EOF
 
-cat > "$cfg/ollama.env" <<'EOF'
+put_file "$cfg/ollama.env" <<'EOF' && ollama_changed=1
 OLLAMA_VULKAN=1
 OLLAMA_IGPU_ENABLE=1
 EOF
-cat > "$cfg/ollama" <<'EOF'
+put_file "$cfg/ollama" <<'EOF' && ollama_changed=1
 type            = process
 command         = /usr/bin/env OLLAMA_VULKAN=1 OLLAMA_IGPU_ENABLE=1 /usr/local/bin/ollama serve
 env-file        = ollama.env
@@ -300,9 +406,10 @@ restart         = false
 smooth-recovery = true
 log-type        = buffer
 EOF
-ln -sfn ../ollama "$cfg/boot.d/ollama"
+[[ -L $cfg/boot.d/ollama ]] || ln -sfn ../ollama "$cfg/boot.d/ollama"
 
-if dinitctl status ollama >/dev/null 2>&1; then
+# Reload the running service only when its files changed
+if [[ -n $ollama_changed ]] && dinitctl status ollama >/dev/null 2>&1; then
   dinitctl rm-dep waits-for boot ollama 2>/dev/null || true
   dinitctl stop ollama || true
   dinitctl unload ollama || true
@@ -311,69 +418,21 @@ if dinitctl status ollama >/dev/null 2>&1; then
 fi
 
 # Virtualbox deployment
-sudo pacman -Syu --needed --noconfirm virtualbox \
+pkg_install virtualbox \
   $([[ $(uname -r) == *"-arch"* ]] && echo "virtualbox-host-modules-arch" || echo "virtualbox-host-dkms linux-headers")
-sudo modprobe vboxdrv vboxnetadp vboxnetflt || true
-sudo mkdir -p /etc/modules-load.d
-echo -e "vboxdrv\nvboxnetadp\nvboxnetflt" | sudo tee /etc/modules-load.d/virtualbox.conf
-sudo gpasswd -a "$USER" vboxusers
-
-# Default file associations. Leftovers from KDE/LXQt point at apps that are no
-# longer installed, so set every common type explicitly.
-mime_default() { local app=$1; shift; xdg-mime default "$app" "$@"; }
-mime_default com.system76.CosmicViewer.desktop image/jpeg image/jpg image/pjpeg image/png \
-  image/gif image/bmp image/x-bmp image/webp image/tiff image/svg+xml image/svg+xml-compressed \
-  image/avif image/heic image/heif image/x-icon image/vnd.microsoft.icon image/jxl \
-  image/x-portable-pixmap image/x-portable-graymap image/x-portable-bitmap
-mime_default org.gnome.Evince.desktop application/pdf application/x-bzpdf application/x-gzpdf \
-  application/postscript image/vnd.djvu application/x-cbz application/x-cbr application/epub+zip
-mime_default libreoffice-writer.desktop application/msword application/rtf text/rtf \
-  application/vnd.openxmlformats-officedocument.wordprocessingml.document \
-  application/vnd.openxmlformats-officedocument.wordprocessingml.template \
-  application/vnd.ms-word.document.macroenabled.12 application/vnd.ms-word.template.macroenabled.12 \
-  application/vnd.oasis.opendocument.text application/vnd.oasis.opendocument.text-template \
-  application/vnd.oasis.opendocument.text-flat-xml application/vnd.wordperfect application/x-doc
-mime_default libreoffice-calc.desktop application/vnd.ms-excel \
-  application/vnd.openxmlformats-officedocument.spreadsheetml.sheet \
-  application/vnd.openxmlformats-officedocument.spreadsheetml.template \
-  application/vnd.ms-excel.sheet.macroenabled.12 application/vnd.ms-excel.sheet.binary.macroenabled.12 \
-  application/vnd.oasis.opendocument.spreadsheet application/vnd.oasis.opendocument.spreadsheet-template \
-  application/vnd.oasis.opendocument.spreadsheet-flat-xml text/csv text/tab-separated-values
-mime_default libreoffice-impress.desktop application/vnd.ms-powerpoint \
-  application/vnd.openxmlformats-officedocument.presentationml.presentation \
-  application/vnd.openxmlformats-officedocument.presentationml.slideshow \
-  application/vnd.openxmlformats-officedocument.presentationml.template \
-  application/vnd.ms-powerpoint.presentation.macroenabled.12 \
-  application/vnd.oasis.opendocument.presentation application/vnd.oasis.opendocument.presentation-template
-mime_default libreoffice-draw.desktop application/vnd.oasis.opendocument.graphics \
-  application/vnd.visio application/vnd.ms-visio.drawing.main+xml
-mime_default libreoffice-math.desktop application/vnd.oasis.opendocument.formula
-mime_default com.system76.CosmicEdit.desktop text/plain text/markdown text/x-log text/xml \
-  application/xml application/json application/x-yaml application/toml text/x-python \
-  application/x-shellscript text/x-shellscript text/x-csrc text/x-chdr text/x-c++src text/rust \
-  text/css text/javascript application/javascript application/x-zerosize
-mime_default brave-origin.desktop text/html application/xhtml+xml x-scheme-handler/http \
-  x-scheme-handler/https x-scheme-handler/about x-scheme-handler/unknown
-mime_default com.system76.CosmicFiles.desktop inode/directory inode/mount-point
-mime_default org.gnome.FileRoller.desktop application/zip application/x-zip-compressed \
-  application/x-7z-compressed application/x-rar application/vnd.rar application/x-rar-compressed \
-  application/x-tar application/x-compressed-tar application/x-bzip-compressed-tar \
-  application/x-xz-compressed-tar application/x-zstd-compressed-tar application/gzip \
-  application/x-gzip application/x-bzip2 application/x-xz application/zstd
-mime_default vlc.desktop video/mp4 video/x-matroska video/webm video/quicktime video/x-msvideo \
-  video/avi video/x-avi video/mpeg video/x-mpeg video/x-mpeg2 video/ogg video/3gpp video/3gpp2 \
-  video/x-flv video/flv video/x-m4v video/x-ms-wmv video/x-ms-asf video/mp2t video/dv \
-  application/x-matroska audio/mpeg audio/x-mp3 audio/mp4 audio/x-m4a audio/aac audio/flac \
-  audio/x-flac audio/ogg audio/x-vorbis+ogg audio/opus audio/webm audio/x-wav audio/x-ms-wma \
-  audio/mpegurl audio/x-mpegurl audio/x-scpls
+lsmod | grep -q "^vboxdrv " || sudo modprobe vboxdrv vboxnetadp vboxnetflt || true
+printf 'vboxdrv\nvboxnetadp\nvboxnetflt\n' | put_file --sudo /etc/modules-load.d/virtualbox.conf
+add_groups vboxusers
 
 # SnapPea screenshot / screen recording tool, built from source.
 # Builds upstream main plus the fixes from my fork that are still open as PRs:
 #   #50 fix/portal-restart-without-systemd  restart xdg-desktop-portal without systemctl
 #   #51 feat/copy-and-save-as-shortcuts     Ctrl+C to copy, Ctrl+S to save as
 # A PR upstream has merged is skipped so their version is used; once both are
-# merged this is just upstream main. Re-running updates and rebuilds.
-sudo pacman -S --needed --noconfirm base-devel git just jq curl \
+# merged this is just upstream main. Skipped once SnapPea is installed and set
+# as the screenshot portal.
+if ! command -v snappea >/dev/null || [[ ! -f ~/.config/xdg-desktop-portal/portals.conf ]]; then
+pkg_install base-devel git just jq curl \
   gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad-libs \
   wayland mesa libdrm glib2 gtk3 dbus libxkbcommon ffmpeg tesseract tesseract-data-eng
 (
@@ -426,6 +485,7 @@ sudo pacman -S --needed --noconfirm base-devel git just jq curl \
   dbus-update-activation-environment XDG_CURRENT_DESKTOP=COSMIC XDG_SESSION_DESKTOP=COSMIC \
     XDG_SESSION_TYPE=wayland 2>/dev/null || true
 ) || echo "warning: SnapPea build/install failed; check output above" >&2
+fi
 
 # Battery applet shows a keyboard backlight slider reading "NaN%" on laptops
 # with no kernel kbd_backlight LED (e.g. Acer Nitro: acer_wmi doesn't expose
@@ -449,7 +509,7 @@ if ! compgen -G '/sys/class/leds/*kbd_backlight*' >/dev/null &&
     echo "cosmic-applets $tag already hides the empty keyboard backlight slider"
     exit 0
   fi
-  sudo pacman -S --needed --noconfirm base-devel git just rustup clang mold
+  pkg_install base-devel git just rustup clang mold
   # Keep the repo package's runtime deps (Artix: libelogind, not systemd-libs)
   deps=$(LC_ALL=C pacman -Qi cosmic-applets | sed -n 's/^Depends On *: //p')
 
@@ -507,17 +567,18 @@ EOF
 fi
 
 # Paru AUR Helper Installation
-sudo pacman -S --needed --noconfirm base-devel git
-rm -rf /tmp/paru && mkdir -p /tmp/paru
-git clone https://aur.archlinux.org/paru.git /tmp/paru
-cd /tmp/paru
-makepkg -si --noconfirm
-cd ~ && rm -rf /tmp/paru
+pkg_install base-devel git
+if ! command -v paru >/dev/null; then
+  rm -rf /tmp/paru && mkdir -p /tmp/paru
+  git clone https://aur.archlinux.org/paru.git /tmp/paru
+  (cd /tmp/paru && makepkg -si --noconfirm)
+  rm -rf /tmp/paru
+fi
 
 # Mint-style automatic network printer queues
-paru -S --needed --noconfirm cups-browsed-git
+pacman -Q cups-browsed-git &>/dev/null || paru -S --needed --noconfirm cups-browsed-git
 
-sudo tee /etc/dinit.d/cups-browsed >/dev/null <<'EOF'
+put_file --sudo /etc/dinit.d/cups-browsed <<'EOF'
 type            = process
 command         = /usr/bin/cups-browsed
 depends-on      = cupsd
@@ -526,41 +587,33 @@ waits-for       = network.target
 smooth-recovery = true
 EOF
 
-sudo tee /etc/cups/cups-browsed.conf >/dev/null <<'EOF'
-BrowseRemoteProtocols dnssd
-CreateIPPPrinterQueues All
-EOF
+# Add these settings unless the conf already sets them
+ensure_line /etc/cups/cups-browsed.conf "BrowseRemoteProtocols dnssd"
+ensure_line /etc/cups/cups-browsed.conf "CreateIPPPrinterQueues All"
 
-sudo dinitctl enable cups-browsed
-sudo dinitctl start cups-browsed
+enable_svc cups-browsed
 
 # Paru optimization — native chroot build support via artools isolation shims
-sudo pacman -S --needed --noconfirm artools-pkg
-sudo ln -sf /usr/bin/mkchrootpkg /usr/local/bin/makechrootpkg
-sudo ln -sf /usr/bin/mkchroot /usr/local/bin/mkarchroot
-sudo ln -sf /usr/bin/chroot-run /usr/local/bin/arch-nspawn
+pkg_install artools-pkg
+[[ -e /usr/local/bin/makechrootpkg ]] || sudo ln -sf /usr/bin/mkchrootpkg /usr/local/bin/makechrootpkg
+[[ -e /usr/local/bin/mkarchroot ]] || sudo ln -sf /usr/bin/mkchroot /usr/local/bin/mkarchroot
+[[ -e /usr/local/bin/arch-nspawn ]] || sudo ln -sf /usr/bin/chroot-run /usr/local/bin/arch-nspawn
 
-sudo tee /etc/paru.conf > /dev/null << 'EOF'
-[options]
-PgpFetch
-Devel
-Provides
-DevelSuffixes = -git -cvs -svn -bzr -darcs -always -hg -fossil
-UseAsk
-SaveChanges
-CleanAfter
-UpgradeMenu
-Chroot
-EOF
+# Add each paru option under [options] unless paru.conf already sets it
+for opt in PgpFetch Devel Provides "DevelSuffixes = -git -cvs -svn -bzr -darcs -always -hg -fossil" \
+           UseAsk SaveChanges CleanAfter UpgradeMenu Chroot; do
+  ensure_option /etc/paru.conf "$opt"
+done
 
 # Shell Theming via Starship Prompt engine
-sudo pacman -S --needed --noconfirm starship
+pkg_install starship
 mkdir -p ~/.config
 
 # Prevent duplicate starship init hooks if script runs multiple times
 grep -q "starship init bash" ~/.bashrc || echo 'eval "$(starship init bash)"' >> ~/.bashrc
 
-cat > ~/.config/starship.toml << 'EOF'
+# Only written if you have no starship.toml yet, so your edits are kept
+put_file --keep ~/.config/starship.toml << 'EOF'
 "$schema" = 'https://starship.rs/config-schema.json'
 format = """
 ┌─$username$hostname$directory$git_branch$git_status$rust$python$nodejs$java$package
@@ -664,12 +717,10 @@ sudo grep -q "^$USER[[:space:]]\+hard[[:space:]]\+nofile[[:space:]]\+524288$" /e
 
 #flatpak steam symlink
 mkdir -p ~/Games/Steam
-ln -sfn ~/.var/app/com.valvesoftware.Steam/.steam/steam/steamapps/common ~/Games/Steam
+[[ -L ~/Games/Steam/common ]] || ln -sfn ~/.var/app/com.valvesoftware.Steam/.steam/steam/steamapps/common ~/Games/Steam
 
-sudo groupadd dialout || true
-sudo groupadd uucp || true
-sudo usermod -aG dialout "$USER"
-sudo usermod -aG uucp "$USER"
+for grp in dialout uucp; do getent group "$grp" >/dev/null || sudo groupadd "$grp"; done
+add_groups dialout uucp
 
 # Remove KDE / Plasma
 # Only runs from outside a Plasma session. Each list keeps only what's installed,
@@ -698,19 +749,24 @@ else
   [[ -n "$qt_pkgs" ]] && { sudo pacman -Rns --noconfirm $qt_pkgs || echo "warning: leftover Qt package removal failed" >&2; }
 
   # Dependencies nothing needs any more (repeat: removing one can orphan another)
-  for _ in 1 2 3; do
+  # Only after removing KDE this run, so a re-run never touches your other orphans
+  [[ -n "$kde_pkgs" ]] && for _ in 1 2 3; do
     orphans=$(pacman -Qdtq) || break
     sudo pacman -Rns --noconfirm $orphans || break
   done
 
   # GTK torrent client in place of the Qt one
-  sudo pacman -S --needed --noconfirm transmission-gtk
+  pkg_install transmission-gtk
 
   # Leftover KDE config, data and cache (~/.config.pre-cosmic still has the config).
   # Skipped if the packages are still there, so a failed removal doesn't leave KDE
   # installed but with its config (and KWallet data) wiped.
+  # Also skipped when there was no KDE left to remove (cleaned up on an earlier
+  # run), so config that other apps have since created is never deleted.
   if [[ $kde_ok -eq 0 ]]; then
     kde_removed=2
+  elif [[ -z "$kde_pkgs" ]]; then
+    kde_removed=1
   else
   (cd ~/.config && rm -rf arkrc baloofileinformationrc baloofilerc dolphinrc gwenviewrc kactivitymanagerdrc \
     kactivitymanagerd-statsrc kate kate-externaltoolspluginrc katerc kateschemarc katevirc kcminputrc \
@@ -735,6 +791,55 @@ else
   fi
 fi
 
+# Default file associations. Leftovers from KDE/LXQt point at apps that are no
+# longer installed. mime_default only fills in types with no working default,
+# so anything you picked yourself is kept. Runs after the KDE removal above so
+# defaults left pointing at removed KDE apps get replaced in the same run.
+mime_default com.system76.CosmicViewer.desktop image/jpeg image/jpg image/pjpeg image/png \
+  image/gif image/bmp image/x-bmp image/webp image/tiff image/svg+xml image/svg+xml-compressed \
+  image/avif image/heic image/heif image/x-icon image/vnd.microsoft.icon image/jxl \
+  image/x-portable-pixmap image/x-portable-graymap image/x-portable-bitmap
+mime_default org.gnome.Evince.desktop application/pdf application/x-bzpdf application/x-gzpdf \
+  application/postscript image/vnd.djvu application/x-cbz application/x-cbr application/epub+zip
+mime_default libreoffice-writer.desktop application/msword application/rtf text/rtf \
+  application/vnd.openxmlformats-officedocument.wordprocessingml.document \
+  application/vnd.openxmlformats-officedocument.wordprocessingml.template \
+  application/vnd.ms-word.document.macroenabled.12 application/vnd.ms-word.template.macroenabled.12 \
+  application/vnd.oasis.opendocument.text application/vnd.oasis.opendocument.text-template \
+  application/vnd.oasis.opendocument.text-flat-xml application/vnd.wordperfect application/x-doc
+mime_default libreoffice-calc.desktop application/vnd.ms-excel \
+  application/vnd.openxmlformats-officedocument.spreadsheetml.sheet \
+  application/vnd.openxmlformats-officedocument.spreadsheetml.template \
+  application/vnd.ms-excel.sheet.macroenabled.12 application/vnd.ms-excel.sheet.binary.macroenabled.12 \
+  application/vnd.oasis.opendocument.spreadsheet application/vnd.oasis.opendocument.spreadsheet-template \
+  application/vnd.oasis.opendocument.spreadsheet-flat-xml text/csv text/tab-separated-values
+mime_default libreoffice-impress.desktop application/vnd.ms-powerpoint \
+  application/vnd.openxmlformats-officedocument.presentationml.presentation \
+  application/vnd.openxmlformats-officedocument.presentationml.slideshow \
+  application/vnd.openxmlformats-officedocument.presentationml.template \
+  application/vnd.ms-powerpoint.presentation.macroenabled.12 \
+  application/vnd.oasis.opendocument.presentation application/vnd.oasis.opendocument.presentation-template
+mime_default libreoffice-draw.desktop application/vnd.oasis.opendocument.graphics \
+  application/vnd.visio application/vnd.ms-visio.drawing.main+xml
+mime_default libreoffice-math.desktop application/vnd.oasis.opendocument.formula
+mime_default com.system76.CosmicEdit.desktop text/plain text/markdown text/x-log text/xml \
+  application/xml application/json application/x-yaml application/toml text/x-python \
+  application/x-shellscript text/x-shellscript text/x-csrc text/x-chdr text/x-c++src text/rust \
+  text/css text/javascript application/javascript application/x-zerosize
+mime_default brave-origin.desktop text/html application/xhtml+xml x-scheme-handler/http \
+  x-scheme-handler/https x-scheme-handler/about x-scheme-handler/unknown
+mime_default com.system76.CosmicFiles.desktop inode/directory inode/mount-point
+mime_default org.gnome.FileRoller.desktop application/zip application/x-zip-compressed \
+  application/x-7z-compressed application/x-rar application/vnd.rar application/x-rar-compressed \
+  application/x-tar application/x-compressed-tar application/x-bzip-compressed-tar \
+  application/x-xz-compressed-tar application/x-zstd-compressed-tar application/gzip \
+  application/x-gzip application/x-bzip2 application/x-xz application/zstd
+mime_default vlc.desktop video/mp4 video/x-matroska video/webm video/quicktime video/x-msvideo \
+  video/avi video/x-avi video/mpeg video/x-mpeg video/x-mpeg2 video/ogg video/3gpp video/3gpp2 \
+  video/x-flv video/flv video/x-m4v video/x-ms-wmv video/x-ms-asf video/mp2t video/dv \
+  application/x-matroska audio/mpeg audio/x-mp3 audio/mp4 audio/x-m4a audio/aac audio/flac \
+  audio/x-flac audio/ogg audio/x-vorbis+ogg audio/opus audio/webm audio/x-wav audio/x-ms-wma \
+  audio/mpegurl audio/x-mpegurl audio/x-scpls
 echo -e "\n--- Installation & Configuration Complete ---"
 if [[ "$kde_removed" -eq 0 ]]; then
   echo "Reboot now. You'll land on the COSMIC greeter. Log in and run this script again to remove KDE."
