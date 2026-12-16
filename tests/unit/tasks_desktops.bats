@@ -758,3 +758,75 @@ fake_ego() {
   [ ! -e "$HOME/.local/share/gnome-shell" ]
   called "flatpak uninstall -y --noninteractive com.mattjakeman.ExtensionManager"
 }
+
+# --- Removing the old desktop entirely ----------------------------------------
+@test "purge_cosmic_files: greeter account, Qt colors, dconf database, gtk.css link into COSMIC's folder" {
+  getent() { [[ $1 == passwd || $1 == group ]] && [[ $2 == cosmic-greeter ]]; }
+  userdel() { log_call "userdel $*"; }
+  groupdel() { log_call "groupdel $*"; }
+  mkdir -p /var/lib/cosmic-greeter "$HOME/.config/qt6ct/colors" "$HOME/.config/gtk-4.0/cosmic" "$HOME/.config/dconf" \
+    "$HOME/.local/state/pop-launcher"
+  touch "$HOME/.config/qt6ct/colors/CosmicDark.conf" "$HOME/.config/qt6ct/colors/Mine.conf" "$HOME/.config/dconf/cosmic" \
+    "$HOME/.config/dconf/user" "$HOME/.config/gtk-4.0/cosmic/dark.css"
+  printf '[Appearance]\ncolor_scheme_path=%s/.config/qt6ct/colors/CosmicDark.conf\nstyle=Fusion\n' "$HOME" \
+    > "$HOME/.config/qt6ct/qt6ct.conf"
+  ln -s "$HOME/.config/gtk-4.0/cosmic/dark.css" "$HOME/.config/gtk-4.0/gtk.css"
+  t purge_cosmic_files
+  called "userdel cosmic-greeter" && called "groupdel cosmic-greeter"
+  [ ! -e /var/lib/cosmic-greeter ]
+  [ ! -e "$HOME/.config/qt6ct/colors/CosmicDark.conf" ] && [ -e "$HOME/.config/qt6ct/colors/Mine.conf" ]
+  [ "$(cat "$HOME/.config/qt6ct/qt6ct.conf")" = $'[Appearance]\nstyle=Fusion' ]
+  [ ! -e "$HOME/.config/dconf/cosmic" ] && [ -e "$HOME/.config/dconf/user" ]
+  [ ! -L "$HOME/.config/gtk-4.0/gtk.css" ] && [ ! -e "$HOME/.config/gtk-4.0/cosmic" ]
+  [ ! -e "$HOME/.local/state/pop-launcher" ]
+}
+
+@test "purge_cosmic_files keeps the greeter's account while cosmic-greeter is installed" {
+  installed cosmic-greeter
+  getent() { return 0; }
+  userdel() { log_call "userdel $*"; }
+  mkdir -p /var/lib/cosmic-greeter
+  t purge_cosmic_files
+  not_called "userdel" && [ -d /var/lib/cosmic-greeter ]
+  rm -rf /var/lib/cosmic-greeter
+}
+
+@test "plasma_cosmic_leftovers waits while you're logged into COSMIC" {
+  mkdir -p "$HOME/.config/cosmic"
+  XDG_CURRENT_DESKTOP=COSMIC run t task_plasma_cosmic_leftovers
+  [ "$status" -eq 3 ] && [ -d "$HOME/.config/cosmic" ]
+}
+
+@test "gnome_remove_others takes every cosmic-* package, also ones outside the group, and keeps GNOME's GPU switcher" {
+  FAKE_GROUP[cosmic]="cosmic-comp"
+  installed cosmic-comp cosmic-osk cosmic-monitor xdg-desktop-portal-cosmic switcheroo-control
+  t task_gnome_remove_others
+  ! have_pkg cosmic-comp && ! have_pkg cosmic-osk && ! have_pkg cosmic-monitor && ! have_pkg xdg-desktop-portal-cosmic
+  called "pacman -D --asexplicit switcheroo-control"
+}
+
+@test "gnome_remove_others leaves COSMIC's files alone when its packages couldn't be removed" {
+  FAKE_GROUP[cosmic]="cosmic-comp"
+  installed cosmic-comp
+  FAKE_FAIL_REMOVE=1
+  mkdir -p "$HOME/.config/cosmic"
+  run t task_gnome_remove_others
+  [ "$status" -eq 1 ] && [ -d "$HOME/.config/cosmic" ]
+}
+
+@test "plasma_remove_cosmic clears COSMIC's files once its packages are gone" {
+  FAKE_GROUP[cosmic]="cosmic-comp"
+  installed cosmic-comp
+  mkdir -p "$HOME/.config/cosmic"
+  t task_plasma_remove_cosmic
+  [ ! -e "$HOME/.config/cosmic" ]
+}
+
+@test "removing GNOME resets GNOME Shell's and its apps' settings, with a session bus" {
+  installed gnome-shell
+  mkdir -p "$HOME/.config/nautilus"
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/x t remove_gnome
+  called "dconf reset -f /org/gnome/shell/" && called "dconf reset -f /org/gnome/mutter/"
+  not_called "dconf reset -f /org/gnome/desktop/"
+  [ ! -e "$HOME/.config/nautilus" ]
+}

@@ -270,3 +270,72 @@ summary_for() {
   run summary
   [ "$status" -eq 0 ] && [[ $output == *"1 of 1 tasks done."* && $output == *"Good to know:"*"reboot please"* ]]
 }
+
+# --- Finishing in the new desktop ----------------------------------------------
+queue_for() {
+  # queue_for DESKTOP ID... : tally those ids as waiting, then queue
+  DESKTOP=$1; shift
+  SELECTED=() RESULT=()
+  local id
+  for id; do SELECTED[$id]=1; RESULT[$id]=later; done
+  tally
+  queue_finish >/dev/null
+}
+
+@test "a move started from the old desktop queues the waiting tasks for the first login into the new one" {
+  XDG_CURRENT_DESKTOP=COSMIC
+  queue_for gnome gnome_remove_others gnome_look
+  [ "$FINISH_QUEUED" = gnome ]
+  local entry=$HOME/.config/autostart/artix-toolbox-finish.desktop dir=$HOME/.local/state/artix-toolbox/finish
+  grep -qx 'OnlyShowIn=GNOME;' "$entry"
+  grep -qx "Exec=\"$dir/launch\"" "$entry"
+  [ -x "$dir/artix-toolbox.sh" ] && [ -x "$dir/finish" ] && [ -x "$dir/launch" ]
+  grep -qF -- "--desktop gnome --only gnome_remove_others,gnome_look --yes" "$dir/finish"
+  bash -n "$dir/finish" && sh -n "$dir/launch"
+}
+
+@test "nothing is queued when you're already in the new desktop, or nothing waits" {
+  XDG_CURRENT_DESKTOP=GNOME
+  queue_for gnome gnome_look
+  [ -z "$FINISH_QUEUED" ]
+  XDG_CURRENT_DESKTOP=COSMIC
+  queue_for gnome
+  [ -z "$FINISH_QUEUED" ]
+  [ ! -e "$HOME/.config/autostart/artix-toolbox-finish.desktop" ]
+}
+
+@test "with --only and no --desktop, the waiting desktop task names the desktop" {
+  XDG_CURRENT_DESKTOP=COSMIC
+  queue_for "" numlock plasma_remove_cosmic
+  [ "$FINISH_QUEUED" = plasma ]
+  grep -qx 'OnlyShowIn=KDE;' "$HOME/.config/autostart/artix-toolbox-finish.desktop"
+}
+
+@test "the queued finish removes its autostart entry, then runs the waiting tasks" {
+  XDG_CURRENT_DESKTOP=COSMIC
+  queue_for gnome gnome_remove_others
+  local dir=$HOME/.local/state/artix-toolbox/finish
+  printf '#!/bin/sh\necho "toolbox $*" >> "%s"\n' "$STUB_LOG" > "$dir/artix-toolbox.sh"
+  bash "$dir/finish" </dev/null || true
+  [ ! -e "$HOME/.config/autostart/artix-toolbox-finish.desktop" ]
+  called "toolbox --desktop gnome --only gnome_remove_others --yes"
+}
+
+@test "the finish launcher opens GNOME Console with the finish script" {
+  XDG_CURRENT_DESKTOP=COSMIC
+  queue_for gnome gnome_remove_others
+  stub_cmd sleep
+  stub_cmd kgx
+  "$HOME/.local/state/artix-toolbox/finish/launch"
+  called "kgx -- $HOME/.local/state/artix-toolbox/finish/finish"
+}
+
+@test "summary after queueing: the terminal opens on its own at login" {
+  XDG_CURRENT_DESKTOP=COSMIC
+  FINISH_QUEUED=gnome
+  summary_for gnome gnome_desktop=ok gnome_remove_others=later
+  [[ $output == *" 2. At the text login screen (tuigreet), press F3, choose GNOME"* ]]
+  [[ $output == *" 3. When you log into GNOME, a terminal opens on its own and finishes the"* ]]
+  [[ $output == *"If no terminal opens, run:  $HOME/.local/state/artix-toolbox/finish/finish"* ]]
+  [[ $output != *"--no-general"* ]]
+}
