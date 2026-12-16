@@ -118,6 +118,32 @@ mime_default() {
     xdg-mime default "$app" "$type"
   done
 }
+
+# remove_set PKG... : remove the ones installed, with the dependencies nothing
+# else needs. One that a package outside the list still needs is left installed
+# (and named), so a shared package doesn't make pacman refuse the whole removal.
+# Sets REMOVED to what it removed; returns pacman's failure.
+remove_set() {
+  local -A want=()
+  local p r changed=1 kept=()
+  REMOVED=
+  for p; do pacman -Q "$p" &>/dev/null && want[$p]=1; done
+  while (( changed )); do
+    changed=0
+    for p in "${!want[@]}"; do
+      for r in $(LC_ALL=C pacman -Qi "$p" | awk '/^Required By/ { f = 1; sub(/^[^:]*: */, ""); print; next }
+                                                  f && /^[^ ]/ { exit } f { print }'); do
+        [[ $r == None || -n ${want[$r]} ]] && continue
+        unset "want[$p]"; kept+=("$p"); changed=1
+        break
+      done
+    done
+  done
+  (( ${#kept[@]} )) && echo "kept, other packages still need them: ${kept[*]}"
+  (( ${#want[@]} )) || return 0
+  REMOVED="${!want[*]}"
+  sudo pacman -Rns --noconfirm "${!want[@]}"
+}
 # -----------------------------------------------------------------------------
 
 # Bring the system up to date first: installing onto a stale package database
@@ -126,10 +152,11 @@ sudo pacman -Syu --noconfirm
 
 # SDDM display manager, started at boot
 # Install explicitly instead of relying on the ISO, and take over from greetd if
-# the COSMIC script was run before (only one display manager can own the VT).
-# sddm-dinit conflicts with greetd-dinit, and --noconfirm would refuse to swap them.
-sudo rm -f /etc/dinit.d/boot.d/greetd /etc/dinit.d/boot.d/cosmic-greeter-daemon
-pacman -Q greetd-dinit &>/dev/null && sudo pacman -Rdd --noconfirm greetd-dinit
+# the COSMIC or GNOME script was run before (only one display manager can own the VT).
+# sddm-dinit conflicts with greetd-dinit and gdm-dinit, and --noconfirm would
+# refuse to swap them.
+sudo rm -f /etc/dinit.d/boot.d/greetd /etc/dinit.d/boot.d/cosmic-greeter-daemon /etc/dinit.d/boot.d/gdm
+for p in greetd-dinit gdm-dinit; do pacman -Q "$p" &>/dev/null && sudo pacman -Rdd --noconfirm "$p"; done
 pkg_install sddm sddm-dinit
 [[ -e /etc/dinit.d/boot.d/sddm ]] || sudo dinitctl enable sddm
 
@@ -147,6 +174,8 @@ pkg_install plasma dolphin konsole kate ark okular gwenview kcalc filelight spec
 # there, so this is a no-op on a machine that never had COSMIC.
 in_cosmic=0
 [[ "${XDG_CURRENT_DESKTOP:-}" == *COSMIC* ]] && in_cosmic=1
+in_gnome=0
+[[ "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]] && in_gnome=1
 
 # Login screen leftovers (greetd's own service went with the SDDM swap above)
 sudo rm -f /etc/dinit.d/cosmic-greeter-daemon /var/log/dinit/cosmic-greeter-daemon.log
@@ -233,15 +262,46 @@ rm -rf ~/.config/cosmic ~/.config/cosmic-initial-setup-done \
   ~/.local/state/cosmic ~/.local/state/cosmic-comp ~/.local/state/cosmic-session.log* \
   ~/.local/share/cosmic ~/.local/share/pop-launcher ~/.cache/cosmic-*
 
+# --- Remove GNOME --------------------------------------------------------------
+# Undoes ArtixGnomeDinitScripts.sh. Before COSMIC's packages below: tuigreet
+# needs greetd, which that step removes. Skipped while logged into GNOME, for
+# the same reason as COSMIC. Kept: gnome-boxes (installed further down), and
+# anything a package outside GNOME still needs.
+gnome_removed=0
+if (( ! in_gnome )); then
+  pacman -Q gnome-boxes &>/dev/null && sudo pacman -D --asexplicit gnome-boxes >/dev/null
+  if remove_set $( { pacman -Sgq gnome gnome-extra 2>/dev/null; printf '%s\n' gnome-session-sysvinit gnome-shell \
+        mutter gnome-shell-extensions gnome-tweaks gnome-browser-connector extension-manager esettingsd \
+        greetd-tuigreet gdm gdm-dinit; } | sort -u | grep -vx gnome-boxes ); then
+    if [[ -n $REMOVED ]]; then
+      for _ in 1 2 3; do
+        orphans=$(pacman -Qdtq) || break
+        sudo pacman -Rns --noconfirm $orphans || break
+      done
+      # GNOME Shell extensions, the Files shred script, tuigreet's memory, the
+      # COSMIC portal config the GNOME script moved aside
+      rm -rf ~/.local/share/gnome-shell ~/.local/share/nautilus
+      rm -f ~/.config/xdg-desktop-portal/portals.conf.cosmic
+      sudo rm -rf /var/cache/tuigreet
+      gnome_removed=1
+    fi
+  else
+    echo "warning: GNOME package removal failed; check pacman output above" >&2
+  fi
+  # esettingsd replaced blocaled; put it back for locale and keyboard settings
+  [[ " $REMOVED " == *" esettingsd "* ]] && ! pacman -Q esettingsd &>/dev/null && pkg_install blocaled
+fi
+
 # Packages: after Plasma is installed above, so -s never takes a library KDE
-# still needs. Skipped while logged into COSMIC: pulling the desktop out from
-# under its own session crashes it halfway through.
+# still needs. Skipped while logged into COSMIC (or GNOME, which logs in through
+# the same greetd): pulling the desktop out from under its own session crashes
+# it halfway through.
 # gnome-keyring goes too: under Plasma, KWallet is the secret store, and two
 # services claiming org.freedesktop.secrets fight over it. Its data in
 # ~/.local/share/keyrings is kept.
 cosmic_removed=0
-if (( in_cosmic )); then
-  echo -e "\n*** Still in COSMIC: skipped removing its packages. Reboot, log into Plasma, and run this script again. ***"
+if (( in_cosmic || in_gnome )); then
+  echo -e "\n*** Still in ${XDG_CURRENT_DESKTOP}: skipped removing COSMIC/GNOME packages. Reboot, log into Plasma, and run this script again. ***"
 else
   cosmic_pkgs=$( { pacman -Qqg cosmic 2>/dev/null; \
     printf '%s\n' cosmic-session cosmic-greeter greetd greetd-agreety greetd-dinit pop-launcher \
@@ -714,8 +774,10 @@ EOF
 
 if (( in_cosmic )); then
   echo -e "\n*** COSMIC is still installed. Reboot, pick Plasma at the SDDM login screen, and run this script again to finish removing COSMIC. ***"
-elif (( cosmic_removed )); then
-  echo -e "\nCOSMIC removed. Apps that kept sign-ins in gnome-keyring (browsers, Nextcloud, gh) will ask you to sign in once; KWallet stores them from now on."
+elif (( in_gnome )); then
+  echo -e "\n*** GNOME is still installed. Reboot, pick Plasma at the SDDM login screen, and run this script again to finish removing GNOME. ***"
+elif (( cosmic_removed || gnome_removed )); then
+  echo -e "\nCOSMIC/GNOME removed. Apps that kept sign-ins in gnome-keyring (browsers, Nextcloud, gh) will ask you to sign in once; KWallet stores them from now on."
 fi
 
 echo -e "\n--- Installation & Configuration Complete ---\nNote: If the kernel was updated during this process, please reboot.\nOtherwise, just log out and back in to refresh your group permissions."

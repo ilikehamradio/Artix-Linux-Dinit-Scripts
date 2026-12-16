@@ -125,6 +125,32 @@ mime_default() {
     xdg-mime default "$app" "$type"
   done
 }
+
+# remove_set PKG... : remove the ones installed, with the dependencies nothing
+# else needs. One that a package outside the list still needs is left installed
+# (and named), so a shared package doesn't make pacman refuse the whole removal.
+# Sets REMOVED to what it removed; returns pacman's failure.
+remove_set() {
+  local -A want=()
+  local p r changed=1 kept=()
+  REMOVED=
+  for p; do pacman -Q "$p" &>/dev/null && want[$p]=1; done
+  while (( changed )); do
+    changed=0
+    for p in "${!want[@]}"; do
+      for r in $(LC_ALL=C pacman -Qi "$p" | awk '/^Required By/ { f = 1; sub(/^[^:]*: */, ""); print; next }
+                                                  f && /^[^ ]/ { exit } f { print }'); do
+        [[ $r == None || -n ${want[$r]} ]] && continue
+        unset "want[$p]"; kept+=("$p"); changed=1
+        break
+      done
+    done
+  done
+  (( ${#kept[@]} )) && echo "kept, other packages still need them: ${kept[*]}"
+  (( ${#want[@]} )) || return 0
+  REMOVED="${!want[*]}"
+  sudo pacman -Rns --noconfirm "${!want[@]}"
+}
 # -----------------------------------------------------------------------------
 
 # Bring the system up to date first: installing onto a stale package database
@@ -141,8 +167,9 @@ pkg_install $(pacman -Sgq cosmic | grep -vx cosmic-store) cosmic-session gnome-k
 # greetd + cosmic-greeter on VT 7
 # greetd-dinit conflicts with sddm-dinit (both provide init-displaymanager), and
 # --noconfirm answers "no" to removing it, so the install silently fails and the
-# machine boots with no display manager. Remove sddm-dinit first.
-pacman -Q sddm-dinit &>/dev/null && sudo pacman -Rdd --noconfirm sddm-dinit
+# machine boots with no display manager. Remove sddm-dinit (and gdm-dinit, if
+# GDM was ever tried) first.
+for p in sddm-dinit gdm-dinit; do pacman -Q "$p" &>/dev/null && sudo pacman -Rdd --noconfirm "$p"; done
 pkg_install greetd greetd-dinit cosmic-greeter
 if [[ ! -f /etc/dinit.d/greetd ]]; then
   echo "ERROR: greetd-dinit did not install; leaving the current display manager alone." >&2
@@ -182,8 +209,8 @@ case "${BASH_EXECUTION_STRING:-}" in
 esac
 EOF
 
-# Swap SDDM for greetd at boot (takes effect on reboot)
-[[ -e /etc/dinit.d/boot.d/sddm ]] && sudo rm -f /etc/dinit.d/boot.d/sddm
+# Swap SDDM (or GDM) for greetd at boot (takes effect on reboot)
+sudo rm -f /etc/dinit.d/boot.d/sddm /etc/dinit.d/boot.d/gdm
 [[ -L /etc/dinit.d/boot.d/greetd ]] || sudo ln -sfn ../greetd /etc/dinit.d/boot.d/greetd
 [[ -L /etc/dinit.d/boot.d/cosmic-greeter-daemon ]] || sudo ln -sfn ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
 # Old name of the per-user service starter; userspawn replaced it and the
@@ -523,6 +550,9 @@ add_groups vboxusers
 # A PR upstream has merged is skipped so their version is used; once both are
 # merged this is just upstream main. Skipped once SnapPea is installed and set
 # as the screenshot portal.
+# The GNOME script moves portals.conf aside (GNOME uses its own portals); put it back
+portals=~/.config/xdg-desktop-portal/portals.conf
+[[ -f $portals.cosmic && ! -f $portals ]] && mv "$portals.cosmic" "$portals"
 if ! command -v snappea >/dev/null || [[ ! -f ~/.config/xdg-desktop-portal/portals.conf ]]; then
 pkg_install base-devel git just jq curl \
   gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad-libs \
@@ -580,17 +610,15 @@ pkg_install base-devel git just jq curl \
 (( $? == 0 )) || echo "warning: SnapPea build/install failed; check output above" >&2
 fi
 
-# cosmic-applets from our fork, github.com/ilikehamradio/cosmic-applets:
-# - the network applet reworked: Disconnect on every connection, real states
-#   instead of "Connected" before it is, VPN MFA prompts that work (zenity
-#   dialog), notifications, connection details, hotspot, mobile broadband;
-# - cosmic-connection-editor, which edits a connection in detail;
-# - the battery applet's "NaN%" keyboard backlight fix.
-# Installed from the fork's latest release, checked against the SHA-256 GitHub
-# publishes, when it's newer than the installed cosmic-applets. A repo update
-# to a newer COSMIC replaces it; re-run once the fork has a release for that
-# version.
-# The unfixed applet saved its wrong answers into the VPN connection; with
+# Network+, our network applet for the COSMIC panel, with
+# cosmic-connection-editor (github.com/ilikehamradio/cosmic-applet-network-plus):
+# Disconnect on every connection, real states instead of "Connected" before
+# it is, VPN MFA prompts that work (zenity dialog), notifications, connection
+# details, hotspot, mobile broadband. A separate package next to the stock
+# applets, so COSMIC updates don't replace it. Installed from its latest
+# release, checked against the SHA-256 GitHub publishes, when that's newer
+# than what's installed.
+# The stock applet saved its wrong answers into the VPN connection; with
 # those in place the VPN plugin refuses to start ("x-vpn-message:... invalid
 # or not supported"). Remove them; the saved password stays.
 if sudo grep -qsE '^x-(vpn-message|dynamic-challenge)' /etc/NetworkManager/system-connections/*.nmconnection; then
@@ -600,11 +628,15 @@ fi
 (
   set -e
   pkg_install curl jq zenity nm-connection-editor
-  asset=$(curl -fsSL https://api.github.com/repos/ilikehamradio/cosmic-applets/releases/latest \
-    | jq -r '.assets[] | select(.name | endswith("-artix-x86_64.pkg.tar.zst")) | "\(.browser_download_url) \(.digest)"' | head -1)
+  # A hand-copied applet binary in place of the stock symlink: back to stock
+  if LC_ALL=C pacman -Qkk cosmic-applets 2>/dev/null | grep -q 'cosmic-applet-network (File type mismatch)'; then
+    sudo pacman -S --noconfirm cosmic-applets
+  fi
+  asset=$(curl -fsSL https://api.github.com/repos/ilikehamradio/cosmic-applet-network-plus/releases/latest \
+    | jq -r '.assets[] | select(.name | endswith("-x86_64.pkg.tar.zst")) | "\(.browser_download_url) \(.digest)"' | head -1)
   url=${asset%% *} sha=${asset##* sha256:}
   if [[ -z $url || $url == null ]]; then
-    echo "warning: the cosmic-applets fork has no Artix package released; skipped" >&2
+    echo "warning: Network+ has no package released yet; skipped" >&2
     exit 0
   fi
   dir=$(mktemp -d)
@@ -612,27 +644,41 @@ fi
   pkg=$dir/${url##*/}
   curl -fsSL -o "$pkg" "$url"
   echo "$sha  $pkg" | sha256sum -c --quiet -
-  new=$(pacman -Qp "$pkg" | awk '{print $2}')   # e.g. 1:1.12.0-1.2
-  old=$(pacman -Q cosmic-applets 2>/dev/null | awk '{print $2}')
-  cmp=1
-  [[ -n $old ]] && cmp=$(vercmp "$new" "$old")
-  if (( cmp > 0 )); then
-    sudo pacman -U --noconfirm "$pkg"
-    # The panel starts them as plain "cosmic-applet-*" (no path) and respawns them
-    pkill '^cosmic-applet-' 2>/dev/null || true
-  elif (( cmp < 0 )); then
-    echo "cosmic-applets $old from the repo is newer than the fork's release $new; kept"
+  new=$(pacman -Qp "$pkg" | awk '{print $2}')
+  old=$(pacman -Q cosmic-applet-network-plus 2>/dev/null | awk '{print $2}')
+  if [[ -z $old ]] || (( $(vercmp "$new" "$old") > 0 )); then
+    # --overwrite: only its own files, in case they were copied in by hand
+    sudo pacman -U --noconfirm \
+      --overwrite /usr/bin/cosmic-connection-editor \
+      --overwrite '/usr/share/applications/io.github.ilikehamradio.*' \
+      --overwrite '/usr/share/cosmic-connection-editor/*' \
+      "$pkg"
+    # The panel starts it again
+    pkill -x cosmic-applet-network-plus 2>/dev/null || true
   else
-    echo "cosmic-applets $old is the fork's latest release"
+    echo "Network+ $old is the latest release"
+  fi
+
+  # Swap the stock Network applet for Network+ in the panel, once: if
+  # Network+ is in a panel already, the panel is left as you have it.
+  # The panel picks up the change at once.
+  panels=~/.config/cosmic
+  if ! grep -qs '"io.github.ilikehamradio.CosmicAppletNetworkPlus"' "$panels"/com.system76.CosmicPanel.*/v1/plugins_*; then
+    for f in /usr/share/cosmic/com.system76.CosmicPanel.*/v1/plugins_*; do
+      mine=$panels/${f#/usr/share/cosmic/}
+      [[ -e $mine ]] || install -D -m644 "$f" "$mine"
+    done
+    sed -i 's/"com\.system76\.CosmicAppletNetwork"/"io.github.ilikehamradio.CosmicAppletNetworkPlus"/' \
+      "$panels"/com.system76.CosmicPanel.*/v1/plugins_*
   fi
 )
 # Checked on its own line: "( ... ) || ..." would switch off set -e inside
-(( $? == 0 )) || echo "warning: cosmic-applets fork install failed; check output above" >&2
+(( $? == 0 )) || echo "warning: Network+ install failed; check output above" >&2
 
 # COSMIC Settings runs nm-connection-editor to edit a connection. This shim,
-# shipped in the fork's package, sends that to cosmic-connection-editor and
+# shipped in the Network+ package, sends that to cosmic-connection-editor and
 # everything else (creating a connection) to the real one; /usr/local/bin is
-# ahead of /usr/bin on PATH. Without the fork's package installed it always
+# ahead of /usr/bin on PATH. Without Network+ installed it always
 # runs the real one. Remove /usr/local/bin/nm-connection-editor to undo.
 if [[ -f /usr/share/cosmic-connection-editor/nm-connection-editor ]]; then
   put_file --sudo /usr/local/bin/nm-connection-editor 755 \
@@ -1003,11 +1049,11 @@ mkdir -p ~/Games/Steam
 for grp in dialout uucp; do getent group "$grp" >/dev/null || sudo groupadd "$grp"; done
 add_groups dialout uucp
 
-# Remove KDE / Plasma
-# Only runs from outside a Plasma session. Each list keeps only what's installed,
-# so a missing package doesn't abort the whole removal.
-if [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]]; then
-  echo -e "\n*** Still in Plasma: skipped KDE removal. Reboot, log into COSMIC, and run this script again. ***"
+# Remove KDE / Plasma and GNOME
+# Only runs from outside a Plasma or GNOME session. Each list keeps only what's
+# installed, so a missing package doesn't abort the whole removal.
+if [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* || "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]]; then
+  echo -e "\n*** Still in ${XDG_CURRENT_DESKTOP}: skipped removing KDE and GNOME. Reboot, log into COSMIC, and run this script again. ***"
   kde_removed=0
 else
   # Keep these GPU tools when their KDE parent goes
@@ -1070,6 +1116,35 @@ else
   sudo rm -f /etc/pam.d/kde
   kde_removed=1
   fi
+
+  # Remove GNOME (from ArtixGnomeDinitScripts.sh). Kept: what this script
+  # installs itself (gnome-keyring, seahorse, evince, file-roller, gnome-boxes)
+  # and gvfs, which COSMIC Files mounts phones and network shares through.
+  # Marked explicit so -s doesn't take them as GNOME's dependencies.
+  for p in gnome-keyring seahorse evince file-roller gnome-boxes $(pacman -Qq | grep '^gvfs'); do
+    pacman -Q "$p" &>/dev/null && sudo pacman -D --asexplicit "$p" >/dev/null
+  done
+  gnome_ok=1
+  if ! remove_set $( { pacman -Sgq gnome gnome-extra 2>/dev/null; printf '%s\n' gnome-session-sysvinit gnome-shell \
+        mutter gnome-shell-extensions gnome-tweaks gnome-browser-connector extension-manager esettingsd \
+        greetd-tuigreet gdm gdm-dinit; } | sort -u \
+        | grep -vxE 'gnome-keyring|seahorse|evince|file-roller|gnome-boxes|gvfs.*' ); then
+    gnome_ok=0
+    echo "warning: GNOME package removal failed; check pacman output above" >&2
+  fi
+  gnome_pkgs=$REMOVED
+  # esettingsd replaced blocaled; put it back for locale and keyboard settings
+  [[ " $gnome_pkgs " == *" esettingsd "* ]] && ! pacman -Q esettingsd &>/dev/null && pkg_install blocaled
+  if [[ $gnome_ok -eq 1 && -n "$gnome_pkgs" ]]; then
+    for _ in 1 2 3; do
+      orphans=$(pacman -Qdtq) || break
+      sudo pacman -Rns --noconfirm $orphans || break
+    done
+    # GNOME Shell extensions, the Files shred script, tuigreet's memory
+    rm -rf ~/.local/share/gnome-shell ~/.local/share/nautilus
+    sudo rm -rf /var/cache/tuigreet
+  fi
+  (( gnome_ok )) || kde_removed=2
 fi
 
 # Default file associations. Leftovers from KDE/LXQt point at apps that are no
@@ -1123,9 +1198,9 @@ mime_default vlc.desktop video/mp4 video/x-matroska video/webm video/quicktime v
   audio/mpegurl audio/x-mpegurl audio/x-scpls
 echo -e "\n--- Installation & Configuration Complete ---"
 if [[ "$kde_removed" -eq 0 ]]; then
-  echo "Reboot now. You'll land on the COSMIC greeter. Log in and run this script again to remove KDE."
+  echo "Reboot now. You'll land on the COSMIC greeter. Log in and run this script again to remove KDE and GNOME."
 elif [[ "$kde_removed" -eq 2 ]]; then
-  echo "KDE packages could not be removed (see pacman errors above); KDE config was left alone. Fix and run this script again."
+  echo "KDE or GNOME packages could not be removed (see pacman errors above); their config was left alone. Fix and run this script again."
 else
   echo -e "Note: If the kernel was updated during this process, please reboot.\nOtherwise, just log out and back in to refresh your group permissions."
 fi
