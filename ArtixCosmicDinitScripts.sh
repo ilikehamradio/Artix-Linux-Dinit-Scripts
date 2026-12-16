@@ -263,6 +263,57 @@ xdg-mime default com.system76.CosmicEdit.desktop text/plain
 xdg-mime default com.system76.CosmicEdit.desktop application/x-zerosize
 xdg-mime default com.system76.CosmicEdit.desktop text/markdown
 
+# SnapPea screenshot / screen recording tool, built from source.
+# Builds upstream main plus the fixes from my fork that are still open as PRs:
+#   #50 fix/portal-restart-without-systemd  restart xdg-desktop-portal without systemctl
+#   #51 feat/copy-and-save-as-shortcuts     Ctrl+C to copy, Ctrl+S to save as
+# A PR upstream has merged is skipped so their version is used; once both are
+# merged this is just upstream main. Re-running updates and rebuilds.
+sudo pacman -S --needed --noconfirm base-devel git just jq curl \
+  gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad-libs \
+  wayland mesa libdrm glib2 gtk3 dbus libxkbcommon ffmpeg tesseract tesseract-data-eng
+(
+  set -e
+  upstream=hojjatabdollahi/snappea
+  fork=https://github.com/ilikehamradio/snappea.git
+  src=~/.local/src/snappea
+  if [[ -d $src/.git ]]; then
+    git -C "$src" fetch --quiet origin main
+  else
+    mkdir -p "$(dirname "$src")"
+    git clone --quiet "https://github.com/$upstream.git" "$src"
+  fi
+  cd "$src"
+  git merge --abort 2>/dev/null || true
+  git checkout --quiet -B main origin/main
+  git reset --quiet --hard origin/main
+
+  for pr in 50:fix/portal-restart-without-systemd 51:feat/copy-and-save-as-shortcuts; do
+    num=${pr%%:*} branch=${pr#*:}
+    merged=$(curl -fsSL "https://api.github.com/repos/$upstream/pulls/$num" | jq -r .merged) || merged=unknown
+    if [[ $merged == true ]]; then
+      echo "snappea: PR #$num is merged upstream, using upstream's version"
+      continue
+    fi
+    if ! git fetch --quiet "$fork" "$branch"; then
+      echo "warning: snappea: could not fetch $branch from fork, building without it" >&2
+      continue
+    fi
+    # Also a no-op if upstream already has these commits (e.g. API was unreachable)
+    if git -c user.name=build -c user.email=build@localhost merge --quiet --no-edit FETCH_HEAD; then
+      echo "snappea: applied PR #$num ($branch)"
+    else
+      git merge --abort
+      echo "warning: snappea: $branch no longer merges cleanly with upstream, building without it" >&2
+    fi
+  done
+
+  just build-release
+  sudo just install
+  # Make SnapPea the screenshot portal (writes ~/.config/xdg-desktop-portal/cosmic-portals.conf)
+  just install-portal
+) || echo "warning: SnapPea build/install failed; check output above" >&2
+
 # Paru AUR Helper Installation
 sudo pacman -S --needed --noconfirm base-devel git
 rm -rf /tmp/paru && mkdir -p /tmp/paru
