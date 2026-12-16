@@ -873,7 +873,30 @@ enable_svc cups-browsed
 pkg_install artools-pkg
 [[ -e /usr/local/bin/makechrootpkg ]] || sudo ln -sf /usr/bin/mkchrootpkg /usr/local/bin/makechrootpkg
 [[ -e /usr/local/bin/mkarchroot ]] || sudo ln -sf /usr/bin/mkchroot /usr/local/bin/mkarchroot
-[[ -e /usr/local/bin/arch-nspawn ]] || sudo ln -sf /usr/bin/chroot-run /usr/local/bin/arch-nspawn
+# arch-nspawn: artools' chroot-run without pacman's CheckSpace. chroot-run
+# doesn't make the chroot's / a mount point, so pacman's free-space check fails
+# ("could not determine root mount point /", "not enough free disk space") and
+# every chroot build stops. The host's pacman.conf keeps CheckSpace.
+[[ -L /usr/local/bin/arch-nspawn ]] && sudo rm /usr/local/bin/arch-nspawn
+put_file --sudo /usr/local/bin/arch-nspawn 755 <<'EOF'
+#!/bin/bash
+args=() conf=
+while (( $# )); do
+  if [[ $1 == -C && -n $2 ]]; then
+    conf=$(mktemp)
+    sed '/^[[:space:]]*CheckSpace/d' "$2" > "$conf"
+    args+=(-C "$conf")
+    shift 2
+  else
+    args+=("$1")
+    shift
+  fi
+done
+chroot-run "${args[@]}"
+rc=$?
+[[ -n $conf ]] && rm -f "$conf"
+exit $rc
+EOF
 
 # Add each paru option under [options] unless paru.conf already sets it
 for opt in PgpFetch Devel Provides "DevelSuffixes = -git -cvs -svn -bzr -darcs -always -hg -fossil" \
@@ -1021,7 +1044,7 @@ else
     echo "warning: KDE package removal failed; check pacman output above" >&2
   fi
 
-  qt_pkgs=$(for p in accounts-qml-module plasma-wayland-protocols qt6-sensors qt5-quickcontrols artix-qt-presets qt6gtk2; do pacman -Q "$p" &>/dev/null && echo "$p"; done)
+  qt_pkgs=$(for p in accounts-qml-module plasma-wayland-protocols qt6-sensors qt5-quickcontrols artix-community-presets artix-qt-presets qt6gtk2; do pacman -Q "$p" &>/dev/null && echo "$p"; done)
   [[ -n "$qt_pkgs" ]] && { sudo pacman -Rns --noconfirm $qt_pkgs || echo "warning: leftover Qt package removal failed" >&2; }
 
   # Dependencies nothing needs any more (repeat: removing one can orphan another)
