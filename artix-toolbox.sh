@@ -1,0 +1,2337 @@
+#!/usr/bin/env bash
+# Artix Linux Toolbox
+# One program that sets up an Artix (dinit) install: move between the COSMIC,
+# KDE Plasma and GNOME desktops, and pick from the general tweaks and apps.
+# Every step is additive and safe to re-run: what's already done is left alone.
+#
+#   ./artix-toolbox.sh                 menus (whiptail, or dialog)
+#   ./artix-toolbox.sh --list          every task id
+#   ./artix-toolbox.sh --desktop cosmic --yes        no menus, defaults
+#   ./artix-toolbox.sh --only ufw,numlock --yes      just those tasks
+#
+# Run it as your normal user; it asks for your sudo password when it needs it.
+#
+# Desktop notes
+# - A desktop's removal of the others is skipped while you're still logged into
+#   one of them (pulling a desktop out from under its own session can kill the
+#   terminal mid-pacman). Reboot, log into the new desktop and run it again.
+# - GNOME: Artix stopped supporting GNOME at 49 (forum.artixlinux.org topic
+#   8700). gnome-session leaves starting gnome-shell and the settings daemons to
+#   systemd; galaxy's gnome-session-sysvinit supplies that piece instead. It
+#   conflicts with GDM, so GNOME logs in through greetd + tuigreet.
+
+TOOLBOX_NAME="Artix Linux Toolbox"
+TOOLBOX_VERSION="1.0.0"
+
+# =============================================================================
+# Helpers. Re-running only does what's missing: packages already installed,
+# services already enabled, files already in place and settings already chosen
+# are left alone.
+# =============================================================================
+
+# Install only the packages that aren't installed yet (groups go to pacman as-is)
+pkg_install() {
+  local missing
+  # pacman -T exits 127 when something is missing: not an error here (and
+  # mustn't trip set -e in the build steps that use this)
+  missing=$(pacman -T "$@" 2>/dev/null) || true
+  [[ -z $missing ]] || sudo pacman -S --needed --noconfirm $missing
+}
+
+# True when every named package is installed
+have_pkg() { pacman -Q "$@" &>/dev/null; }
+
+# Print the named packages that are installed
+installed_of() {
+  local p
+  for p; do pacman -Q "$p" &>/dev/null && echo "$p"; done
+  return 0
+}
+
+# Mark installed packages as explicitly installed, so a -Rs removal of something
+# that pulled them in as a dependency keeps them
+mark_explicit() {
+  local p
+  for p; do pacman -Q "$p" &>/dev/null && sudo pacman -D --asexplicit "$p" >/dev/null; done
+  return 0
+}
+
+# Remove dependencies nothing needs any more (repeat: removing one can orphan
+# another). Only call this right after removing something, so a re-run never
+# touches orphans you had before.
+drop_orphans() {
+  local orphans _
+  for _ in 1 2 3; do
+    orphans=$(pacman -Qdtq) || break
+    sudo pacman -Rns --noconfirm $orphans || break
+  done
+  return 0
+}
+
+# Install only the Flathub apps that aren't installed yet
+flatpak_install() {
+  local app missing=()
+  for app; do flatpak info "$app" &>/dev/null || missing+=("$app"); done
+  (( ${#missing[@]} )) && sudo flatpak install -y --noninteractive flathub "${missing[@]}"
+  return 0
+}
+
+# put_file [--sudo] [--keep] DEST [MODE] <<'EOF' ... EOF
+# Writes DEST only when it's missing or its content differs. With --keep, a
+# file that already exists is never touched (for config you may have edited).
+# Returns 0 when it wrote the file, 1 when it left it alone.
+put_file() {
+  local run= keep= tmp
+  while [[ $1 == --* ]]; do
+    case $1 in --sudo) run=sudo ;; --keep) keep=1 ;; esac
+    shift
+  done
+  local dest=$1 mode=${2:-644}
+  tmp=$(mktemp)
+  cat > "$tmp"
+  if { [[ -n $keep && -e $dest ]] || cmp -s "$tmp" "$dest"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+  $run install -D -m "$mode" "$tmp" "$dest"
+  rm -f "$tmp"
+  echo "wrote $dest"
+}
+
+# Add a setting under [options] in an ini-style file unless that key is
+# already set (commented-out defaults don't count)
+ensure_option() {
+  local file=$1 line=$2 key=${2%% *}
+  sudo grep -qE "^${key}([[:space:]=]|$)" "$file" 2>/dev/null && return 0
+  if sudo grep -q '^\[options\]' "$file" 2>/dev/null; then
+    sudo sed -i "/^\[options\]/a $line" "$file"
+  else
+    printf '[options]\n%s\n' "$line" | sudo tee -a "$file" >/dev/null
+  fi
+}
+
+# Add a line to a file unless a line starting with the same key is there
+ensure_line() {
+  local file=$1 line=$2 key=${2%% *}
+  sudo grep -qE "^${key}([[:space:]]|$)" "$file" 2>/dev/null || echo "$line" | sudo tee -a "$file" >/dev/null
+}
+
+# Enable (start at boot) and start a system dinit service, if not already
+enable_svc() {
+  local svc
+  for svc; do
+    [[ -e /etc/dinit.d/boot.d/$svc ]] || sudo dinitctl enable "$svc"
+    sudo dinitctl is-started "$svc" &>/dev/null || sudo dinitctl start "$svc"
+  done
+}
+
+# Add $USER to each group that exists and they're not already in
+add_groups() {
+  local grp
+  for grp; do
+    getent group "$grp" >/dev/null || continue
+    getent group "$grp" | cut -d: -f4 | tr , '\n' | grep -qx "$USER" || sudo usermod -aG "$grp" "$USER"
+  done
+  return 0
+}
+
+# True when a .desktop file of that name is installed (natively or as a Flatpak)
+desktop_exists() {
+  local d
+  for d in ~/.local/share/applications /usr/local/share/applications /usr/share/applications \
+           /var/lib/flatpak/exports/share/applications ~/.local/share/flatpak/exports/share/applications; do
+    [[ -f $d/$1 ]] && return 0
+  done
+  return 1
+}
+
+# mime_default APP TYPE... : set APP as the default for each type that has no
+# default yet, or whose default points at an app that isn't installed any more.
+# A default you picked for an installed app is kept.
+mime_default() {
+  local app=$1 type cur
+  shift
+  desktop_exists "$app" || return 0
+  for type; do
+    # Your own mimeapps.list entry wins; xdg-mime query silently skips a dead one
+    cur=$(awk -F= -v t="$type" '/^\[/ { d = ($0 == "[Default Applications]") } d && $1 == t { print $2; exit }' \
+      "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" 2>/dev/null) || true
+    [[ -n $cur ]] || cur=$(xdg-mime query default "$type" 2>/dev/null)
+    cur=${cur%%;*}
+    [[ -n $cur ]] && desktop_exists "$cur" && continue
+    xdg-mime default "$app" "$type"
+  done
+  return 0
+}
+
+# remove_set PKG... : remove the ones installed, with the dependencies nothing
+# else needs. One that a package outside the list still needs is left installed
+# (and named), so a shared package doesn't make pacman refuse the whole removal.
+# Sets REMOVED to what it removed; returns pacman's failure.
+remove_set() {
+  local -A want=()
+  local p r changed=1 kept=()
+  REMOVED=
+  for p; do pacman -Q "$p" &>/dev/null && want[$p]=1; done
+  while (( changed )); do
+    changed=0
+    for p in "${!want[@]}"; do
+      for r in $(LC_ALL=C pacman -Qi "$p" | awk '/^Required By/ { f = 1; sub(/^[^:]*: */, ""); print; next }
+                                                  f && /^[^ ]/ { exit } f { print }'); do
+        [[ $r == None || -n ${want[$r]} ]] && continue
+        unset "want[$p]"; kept+=("$p"); changed=1
+        break
+      done
+    done
+  done
+  (( ${#kept[@]} )) && echo "kept, other packages still need them: ${kept[*]}"
+  (( ${#want[@]} )) || return 0
+  REMOVED="${!want[*]}"
+  sudo pacman -Rns --noconfirm "${!want[@]}"
+}
+
+# True while logged into a desktop whose XDG_CURRENT_DESKTOP contains $1
+in_desktop() { [[ "${XDG_CURRENT_DESKTOP:-}" == *"$1"* ]]; }
+
+# Back up ~/.config once, before a new desktop writes its own settings
+backup_config() { [[ -d ~/.config.$1 ]] || cp -a ~/.config ~/.config."$1"; }
+
+# Remove display-manager service packages. sddm-dinit, greetd-dinit and
+# gdm-dinit all provide init-displaymanager, and --noconfirm answers "no" to
+# swapping one for another, so the install would silently fail and the machine
+# would boot with no display manager.
+dm_remove() {
+  local p
+  for p; do pacman -Q "$p" &>/dev/null && sudo pacman -Rdd --noconfirm "$p"; done
+  return 0
+}
+
+# Start greetd at boot through a boot.d link (not "dinitctl enable", which would
+# start it now, in the middle of your session). Takes effect on reboot.
+greetd_at_boot() {
+  sudo rm -f /etc/dinit.d/boot.d/sddm /etc/dinit.d/boot.d/gdm
+  [[ -L /etc/dinit.d/boot.d/greetd ]] || sudo ln -sfn ../greetd /etc/dinit.d/boot.d/greetd
+  # Old name of the per-user service starter; userspawn replaced it and the
+  # leftover link makes dinit warn at every boot
+  [[ -L /etc/dinit.d/boot.d/dinit-user-spawn && ! -e /etc/dinit.d/boot.d/dinit-user-spawn ]] \
+    && sudo rm -f /etc/dinit.d/boot.d/dinit-user-spawn
+  return 0
+}
+
+# Unlock gnome-keyring at login so apps like Nextcloud, Brave and gh stay
+# signed in after a reboot. Without systemd nothing starts or unlocks the
+# keyring: it starts locked the first time an app asks for a secret, and the
+# app treats that as being signed out. greetd runs PAM under the service named
+# in its config (default "greetd"), and pam_gnome_keyring unlocks the keyring
+# named "login" with your login password.
+greetd_pam_keyring() {
+  local pam
+  pam=$(sed -n 's/^[[:space:]]*service[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /etc/greetd/config.toml 2>/dev/null | head -1)
+  pam=/etc/pam.d/${pam:-greetd}
+  [[ -f $pam ]] && ! grep -q pam_gnome_keyring "$pam" || return 0
+  sudo cp "$pam" "$pam.bak"
+  awk '
+    { line[NR] = $0 }
+    $1 == "auth"     { a = NR }
+    $1 == "session"  { s = NR }
+    $1 == "password" { p = NR }
+    END {
+      for (i = 1; i <= NR; i++) {
+        print line[i]
+        if (i == a) print "auth       optional     pam_gnome_keyring.so"
+        if (i == s) print "session    optional     pam_gnome_keyring.so auto_start"
+        if (i == p) print "password   optional     pam_gnome_keyring.so"
+      }
+      if (!p) print "password   optional     pam_gnome_keyring.so"
+    }' "$pam.bak" | sudo tee "$pam" >/dev/null
+}
+
+# One session bus: dinit's userspawn already runs one at $XDG_RUNTIME_DIR/bus
+# (pipewire and wireplumber are on it). COSMIC's start-cosmic and GNOME's
+# gnome-session both go through a login shell; pointing that shell at the bus
+# makes the whole session (and gnome-keyring's org.freedesktop.secrets) use it
+# instead of a second, private one that can't see pipewire or the keyring.
+dbus_user_bus() {
+  put_file --sudo /etc/profile.d/dbus-user-bus.sh <<'EOF'
+# Use dinit's per-user D-Bus as the session bus (see artix-toolbox.sh)
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -n "$XDG_RUNTIME_DIR" ]; then
+  _i=0
+  while [ ! -S "$XDG_RUNTIME_DIR/bus" ] && [ $_i -lt 50 ]; do sleep 0.1; _i=$((_i + 1)); done
+  [ -S "$XDG_RUNTIME_DIR/bus" ] && export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+  unset _i
+fi
+EOF
+  return 0
+}
+
+# A keyring made before the PAM fix (e.g. "Default_Keyring") won't be unlocked
+# by PAM. Rename it to "login" and give it your login password in Seahorse.
+keyring_name_note() {
+  if [[ -d ~/.local/share/keyrings && ! -f ~/.local/share/keyrings/login.keyring ]] \
+     && compgen -G ~/.local/share/keyrings/'*.keyring' >/dev/null; then
+    note "Your keyring is not named 'login', so login won't unlock it. Close apps using it, then:
+  pkill -x gnome-keyring-d; cd ~/.local/share/keyrings
+  mv <Name>.keyring login.keyring; printf login > default
+and in Seahorse set its password to your login password."
+  fi
+  return 0
+}
+
+# Remove KDE / Plasma, then its leftover config, data and cache. $1 names the
+# ~/.config backup that still has the config. Returns 1 when pacman failed;
+# the config is then left alone, so KDE isn't left installed but unconfigured.
+remove_kde() {
+  local backup=$1 kde_pkgs qt_pkgs
+  # Keep these GPU tools when their KDE parent goes
+  mark_explicit mesa-utils vulkan-tools
+
+  kde_pkgs=$( { pacman -Qqg plasma kde-applications 2>/dev/null; \
+    printf '%s\n' kwallet artix-plasma-splash artix-sddm-theme kaccounts-providers kaccounts-integration \
+      kio-gdrive kdialog kdoctools kwayland-integration sddm sddm-dinit powerdevil print-manager \
+      spectacle partitionmanager transmission-qt; } | sort -u | while read -r p; do pacman -Q "$p" &>/dev/null && echo "$p"; done )
+  # -c (cascade): KDE libraries outside these lists (kio, libkgapi, pimcommon,
+  # purpose...) depend on kwallet/plasma-activities/kaccounts, and without it
+  # pacman refuses the whole transaction and nothing is removed.
+  if [[ -n $kde_pkgs ]] && ! sudo pacman -Rnsc --noconfirm $kde_pkgs; then
+    echo "warning: KDE package removal failed; check pacman output above" >&2
+    return 1
+  fi
+
+  qt_pkgs=$(installed_of accounts-qml-module plasma-wayland-protocols qt6-sensors qt5-quickcontrols \
+    artix-community-presets artix-qt-presets qt6gtk2)
+  [[ -n $qt_pkgs ]] && { sudo pacman -Rns --noconfirm $qt_pkgs || echo "warning: leftover Qt package removal failed" >&2; }
+
+  # GTK torrent client in place of the Qt one
+  pkg_install transmission-gtk
+
+  # No KDE left to remove (cleaned up on an earlier run): leave config that
+  # other apps have since created alone
+  [[ -n $kde_pkgs ]] || return 0
+  drop_orphans
+
+  # Leftover KDE config, data and cache (~/.config.$backup still has the config)
+  (cd ~/.config && rm -rf arkrc baloofileinformationrc baloofilerc dolphinrc gwenviewrc kactivitymanagerdrc \
+    kactivitymanagerd-statsrc kate kate-externaltoolspluginrc katerc kateschemarc katevirc kcminputrc \
+    kconf_updaterc kded5rc kdedefaults kdeglobals kglobalshortcutsrc kiorc konsolerc konsolesshconfig \
+    konversationrc kservicemenurc ksmserverrc ktimezonedrc ktrashrc kwalletrc kwinoutputconfig.json kwinrc \
+    kwinrulesrc kwriterc okularpartrc okularrc plasma-localerc plasmanotifyrc \
+    plasma-org.kde.plasma.desktop-appletsrc plasmaparc plasmashellrc plasma-welcomerc plasma-workspace \
+    powermanagementprofilesrc spectaclerc Trolltech.conf xdg-desktop-portal-kderc \
+    akonadi akonadi_*rc akonadi-firstrunrc bluedevilglobalrc emaildefaults kalendaracrc katemetainfos KDE \
+    kdeglobals.bak* kmail2rc kmailsearchindexingrc korganizerrc krdcrc okular-generator-popplerrc plasma-nm \
+    powerdevil.notifyrc powerdevilrc qt5ct session gtkrc gtkrc-2.0 xsettingsd)
+  (cd ~/.local/share && rm -rf baloo dolphin gwenview kactivitymanagerd kate kded6 kio klipper knewstuff3 \
+    konsole krunnerstaterc kwalletd okular plasma plasma-systemmonitor sddm \
+    akonadi akonadi_* ark color-schemes contacts kmail2 krdc kscreen kwin kwrite local-mail \
+    user-places.xbel.bak user-places.xbel.tbcache)
+  rm -rf ~/.cache/{akonadi_*,kcmshell6,KDE,kmail2,org.kde.*,plasma.emojier,qtshadercache-*} \
+    ~/.gtkrc-2.0 ~/.gtkrc-2.0-kde4 ~/.kde ~/.kde4
+  rm -rf ~/.cache/{kpackage-knshandler,krunner,kscreenlocker_greet,kscreen_osd_service,ksmserver-logout-greeter,ksplash,ksvg-elements,kwin,kwinsession.kcache,plasmashell,plasma-systemmonitor,plasma_theme_default.kcache,plasma_theme_oxygen.kcache} ~/.cache/ksycoca6_*
+  rm -f ~/kscreenlocker-*-patched.pkg.tar.zst
+  sudo rm -f /etc/pam.d/kde
+  echo "removed KDE (its config is backed up in ~/.config.$backup)"
+}
+
+# Remove GNOME: groups gnome and gnome-extra plus the pieces the GNOME tasks
+# install, minus KEEP (packages, or patterns like 'gvfs.*'). Anything a package
+# outside GNOME still needs is kept. dconf is left alone: GTK apps share it.
+# Sets REMOVED; returns 1 when pacman failed.
+remove_gnome() {
+  local keep pkgs
+  keep=$(IFS='|'; echo "$*")
+  pkgs=$( { pacman -Sgq gnome gnome-extra 2>/dev/null; printf '%s\n' gnome-session-sysvinit gnome-shell \
+      mutter gnome-shell-extensions gnome-tweaks gnome-browser-connector extension-manager esettingsd \
+      greetd-tuigreet gdm gdm-dinit; } | sort -u | grep -vxE "${keep:-^$}" )
+  if ! remove_set $pkgs; then
+    echo "warning: GNOME package removal failed; check pacman output above" >&2
+    return 1
+  fi
+  # esettingsd replaced blocaled; put it back for locale and keyboard settings
+  [[ " $REMOVED " == *" esettingsd "* ]] && ! have_pkg esettingsd && pkg_install blocaled
+  [[ -n $REMOVED ]] || return 0
+  drop_orphans
+  # GNOME Shell extensions, the Files shred script, tuigreet's memory
+  rm -rf ~/.local/share/gnome-shell ~/.local/share/nautilus
+  sudo rm -rf /var/cache/tuigreet
+  echo "removed GNOME"
+}
+
+# Install paru (AUR helper) if it isn't installed yet
+ensure_paru() {
+  command -v paru >/dev/null && return 0
+  pkg_install base-devel git || return 1
+  local dir rc
+  dir=$(mktemp -d)
+  git clone https://aur.archlinux.org/paru.git "$dir/paru" && (cd "$dir/paru" && makepkg -si --noconfirm)
+  rc=$?
+  rm -rf "$dir"
+  return $rc
+}
+
+# Install packages from the AUR (or the repos) through paru
+aur_install() { ensure_paru && paru -S --needed --noconfirm "$@"; }
+
+# Messages for the summary at the end of the run (tasks run in subshells)
+note() { [[ -n ${NOTES_FILE:-} ]] && printf '%s\n\n' "$*" >> "$NOTES_FILE"; echo "NOTE: $*"; }
+
+# =============================================================================
+# Task registry. Tasks run in the order they're registered here, which is the
+# order the old per-desktop scripts ran them in: system update, the desktop's
+# own setup, the general tasks, then the desktop's late steps (dock/dash pins
+# after Brave is installed, removing the old desktops, default apps).
+# =============================================================================
+TASK_IDS=()
+declare -gA TASK_SECTION=() TASK_LABEL=() TASK_DEFAULT=()
+
+# task ID SECTION LABEL [on|off]
+task() {
+  TASK_IDS+=("$1")
+  TASK_SECTION[$1]=$2
+  TASK_LABEL[$1]=$3
+  TASK_DEFAULT[$1]=${4:-on}
+}
+
+DESKTOPS=(cosmic plasma gnome)
+declare -gA DESKTOP_NAME=([cosmic]=COSMIC [plasma]="KDE Plasma" [gnome]=GNOME)
+declare -gA DESKTOP_XDG=([cosmic]=COSMIC [plasma]=KDE [gnome]=GNOME)
+
+# --- System -------------------------------------------------------------------
+task update general "System update first (pacman -Syu)"
+# Bring the system up to date first: installing onto a stale package database
+# is a partial upgrade, which Arch-based systems don't support.
+task_update() { sudo pacman -Syu --noconfirm; }
+
+# =============================================================================
+# COSMIC
+# =============================================================================
+task cosmic_desktop cosmic "Install COSMIC (without COSMIC Store)"
+task_cosmic_desktop() {
+  # From Artix's galaxy repo. The whole cosmic group except cosmic-store: Haul
+  # replaces it.
+  pkg_install $(pacman -Sgq cosmic | grep -vx cosmic-store) cosmic-session gnome-keyring || return 2
+  backup_config pre-cosmic
+}
+
+task cosmic_greeter cosmic "Login screen: greetd + cosmic-greeter on VT 7"
+task_cosmic_greeter() {
+  dm_remove sddm-dinit gdm-dinit
+  pkg_install greetd greetd-dinit cosmic-greeter
+  if [[ ! -f /etc/dinit.d/greetd ]]; then
+    echo "ERROR: greetd-dinit did not install; leaving the current display manager alone." >&2
+    return 2
+  fi
+  if ! grep -q 'cosmic-greeter-start' /etc/greetd/config.toml 2>/dev/null; then
+    [[ -f /etc/greetd/config.toml ]] && sudo cp /etc/greetd/config.toml /etc/greetd/config.toml.bak
+    sudo cp /etc/greetd/cosmic-greeter.toml /etc/greetd/config.toml
+  fi
+  grep -q '^vt = 7$' /etc/greetd/config.toml || sudo sed -i 's/^vt = .*/vt = 7/' /etc/greetd/config.toml
+
+  # COSMIC's login helper has no dinit service, so add one. Its output goes to
+  # a log file: without one dinit prints it on the console, so its "failed to
+  # connect to journald" (no systemd) showed on screen before the login screen.
+  # Started before greetd so the greeter doesn't wait for it.
+  put_file --sudo /etc/dinit.d/cosmic-greeter-daemon <<'EOF'
+type = process
+command = /usr/bin/cosmic-greeter-daemon
+depends-on = dbus
+before = greetd
+logfile = /var/log/dinit/cosmic-greeter-daemon.log
+EOF
+
+  # The same journald complaint from cosmic-session lands on the screen at
+  # logout: start-cosmic runs the session through a login shell, so that shell
+  # sends the session's output to a log file instead (kept under 5 MB).
+  put_file --sudo /etc/profile.d/cosmic-session-log.sh <<'EOF'
+# Send COSMIC's session output to a log instead of the screen (see artix-toolbox.sh)
+case "${BASH_EXECUTION_STRING:-}" in
+  *start-cosmic*--in-login-shell*)
+    _log="$HOME/.local/state/cosmic-session.log"
+    mkdir -p "${_log%/*}"
+    [ "$(stat -c %s "$_log" 2>/dev/null || echo 0)" -gt 5000000 ] && mv -f "$_log" "$_log.old"
+    exec >>"$_log" 2>&1
+    unset _log
+    ;;
+esac
+EOF
+
+  greetd_at_boot
+  [[ -L /etc/dinit.d/boot.d/cosmic-greeter-daemon ]] \
+    || sudo ln -sfn ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
+  note "COSMIC's login screen takes over at the next reboot."
+}
+
+task cosmic_polkit cosmic "Password prompts: polkit helper link for cosmic-osd"
+task_cosmic_polkit() {
+  # cosmic-osd is COSMIC's polkit agent. It reaches polkit's helper through a
+  # systemd socket, or else runs /usr/libexec/polkit-agent-helper-1. Artix has
+  # no systemd and keeps the helper in /usr/lib/polkit-1, so with no link every
+  # pkexec fails with "Not authorized" without showing a prompt.
+  [[ -e /usr/libexec/polkit-agent-helper-1 ]] \
+    || { sudo mkdir -p /usr/libexec && sudo ln -sfn /usr/lib/polkit-1/polkit-agent-helper-1 /usr/libexec/polkit-agent-helper-1; }
+}
+
+task cosmic_keyring cosmic "Unlock gnome-keyring at login (PAM + session bus)"
+task_cosmic_keyring() {
+  # cosmic-greeter uses PAM's "login" service, named in greetd's config.
+  # PAM alone isn't enough: start-cosmic runs "gnome-keyring-daemon --start"
+  # before it has a session bus, then makes a private one with dbus-run-session,
+  # so the keyring never registers org.freedesktop.secrets. dbus_user_bus points
+  # the login shell start-cosmic runs first at dinit's user bus.
+  pkg_install seahorse gnome-keyring
+  greetd_pam_keyring
+  dbus_user_bus
+  keyring_name_note
+}
+
+task cosmic_flatpak_remote cosmic "COSMIC Flatpak remote (COSMIC Store applets/extras)"
+task_cosmic_flatpak_remote() {
+  pkg_install flatpak
+  flatpak remote-add --if-not-exists --user cosmic https://apt.pop-os.org/cosmic/cosmic.flatpakrepo
+}
+
+task cosmic_apps cosmic "GTK companion apps: Evince, File Roller, GParted"
+task_cosmic_apps() { pkg_install evince file-roller gparted; }
+
+task cosmic_launcher cosmic "Launcher: 'brave' opens the app, not a web search"
+task_cosmic_launcher() {
+  # Typing "brave" shows a "Brave Search:" web result above the Brave app. The
+  # web plugin merges every config it finds, so a user config can't drop a
+  # keyword; instead a user copy of the plugin only takes queries that start
+  # with one of its other keywords. Brave Search stays on "bs".
+  local web_kws
+  web_kws=$(grep -oE 'matches: \[[^]]*\]' /usr/lib/pop-launcher/plugins/web/config.ron 2>/dev/null \
+    | grep -oE '"[^"]+"' | tr -d '"' | grep -vx brave | paste -sd'|')
+  [[ -n $web_kws ]] || return 0
+  mkdir -p ~/.local/share/pop-launcher/plugins/web
+  ln -sfn /usr/lib/pop-launcher/plugins/web/web ~/.local/share/pop-launcher/plugins/web/web
+  put_file ~/.local/share/pop-launcher/plugins/web/plugin.ron <<EOF
+(
+    name: "Web search",
+    description: "Syntax: { ddg | google | ... } <keywords>\nExample: ddg how to install Pop!_OS",
+    query: (help: "ddg ", priority: High, regex: "^($web_kws)( |\$)"),
+    bin: (path: "web"),
+    icon: Name("system-search"),
+    history: true,
+)
+EOF
+  return 0
+}
+
+task cosmic_snappea cosmic "SnapPea screenshots / screen recording (built from source)"
+task_cosmic_snappea() {
+  # Builds upstream main plus the fixes from my fork that are still open as PRs:
+  #   #50 fix/portal-restart-without-systemd  restart xdg-desktop-portal without systemctl
+  #   #51 feat/copy-and-save-as-shortcuts     Ctrl+C to copy, Ctrl+S to save as
+  # A PR upstream has merged is skipped so their version is used. Skipped once
+  # SnapPea is installed and set as the screenshot portal.
+  # The GNOME setup moves portals.conf aside (GNOME uses its own portals); put it back
+  local portals=~/.config/xdg-desktop-portal/portals.conf
+  [[ -f $portals.cosmic && ! -f $portals ]] && mv "$portals.cosmic" "$portals"
+  command -v snappea >/dev/null && [[ -f $portals ]] && return 0
+  pkg_install base-devel git just jq curl \
+    gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad-libs \
+    wayland mesa libdrm glib2 gtk3 dbus libxkbcommon ffmpeg tesseract tesseract-data-eng
+  (
+    set -e
+    upstream=hojjatabdollahi/snappea
+    fork=https://github.com/ilikehamradio/snappea.git
+    src=~/.local/src/snappea
+    if [[ -d $src/.git ]]; then
+      git -C "$src" fetch --quiet origin main
+    else
+      mkdir -p "$(dirname "$src")"
+      git clone --quiet "https://github.com/$upstream.git" "$src"
+    fi
+    cd "$src"
+    git merge --abort 2>/dev/null || true
+    git checkout --quiet -B main origin/main
+    git reset --quiet --hard origin/main
+
+    for pr in 50:fix/portal-restart-without-systemd 51:feat/copy-and-save-as-shortcuts; do
+      num=${pr%%:*} branch=${pr#*:}
+      merged=$(curl -fsSL "https://api.github.com/repos/$upstream/pulls/$num" | jq -r .merged) || merged=unknown
+      if [[ $merged == true ]]; then
+        echo "snappea: PR #$num is merged upstream, using upstream's version"
+        continue
+      fi
+      if ! git fetch --quiet "$fork" "$branch"; then
+        echo "warning: snappea: could not fetch $branch from fork, building without it" >&2
+        continue
+      fi
+      # Also a no-op if upstream already has these commits (e.g. API was unreachable)
+      if git -c user.name=build -c user.email=build@localhost merge --quiet --no-edit FETCH_HEAD; then
+        echo "snappea: applied PR #$num ($branch)"
+      else
+        git merge --abort
+        echo "warning: snappea: $branch no longer merges cleanly with upstream, building without it" >&2
+      fi
+    done
+
+    just build-release
+    sudo just install
+    # Make SnapPea the screenshot portal (writes ~/.config/xdg-desktop-portal/cosmic-portals.conf)
+    just install-portal
+    # Without systemd, start-cosmic never exports XDG_CURRENT_DESKTOP to D-Bus
+    # activation, so xdg-desktop-portal starts with no desktop name, skips
+    # cosmic-portals.conf and falls back to gtk (no Screenshot backend), and
+    # the Print key fails with PortalNotFound. portals.conf is the fallback
+    # the portal reads when no desktop name is set.
+    cp ~/.config/xdg-desktop-portal/cosmic-portals.conf ~/.config/xdg-desktop-portal/portals.conf
+    # Fix the current session's activation environment too (no-op outside a session)
+    dbus-update-activation-environment XDG_CURRENT_DESKTOP=COSMIC XDG_SESSION_DESKTOP=COSMIC \
+      XDG_SESSION_TYPE=wayland 2>/dev/null || true
+  )
+}
+
+task cosmic_networkplus cosmic "Network+ panel applet and connection editor"
+task_cosmic_networkplus() {
+  # Network+ (github.com/ilikehamradio/cosmic-applet-network-plus): Disconnect
+  # on every connection, real states, VPN MFA prompts that work, notifications,
+  # connection details, hotspot, mobile broadband. A separate package next to
+  # the stock applets, installed from its latest release (SHA-256 checked) when
+  # that's newer than what's installed.
+  # The stock applet saved its wrong answers into the VPN connection; with
+  # those in place the VPN plugin refuses to start. Remove them; the saved
+  # password stays.
+  if sudo grep -qsE '^x-(vpn-message|dynamic-challenge)' /etc/NetworkManager/system-connections/*.nmconnection; then
+    sudo sed -i -E '/^x-(vpn-message|dynamic-challenge)/d' /etc/NetworkManager/system-connections/*.nmconnection
+    sudo nmcli connection reload
+  fi
+  (
+    set -e
+    pkg_install curl jq zenity nm-connection-editor
+    # A hand-copied applet binary in place of the stock symlink: back to stock
+    if LC_ALL=C pacman -Qkk cosmic-applets 2>/dev/null | grep -q 'cosmic-applet-network (File type mismatch)'; then
+      sudo pacman -S --noconfirm cosmic-applets
+    fi
+    asset=$(curl -fsSL https://api.github.com/repos/ilikehamradio/cosmic-applet-network-plus/releases/latest \
+      | jq -r '.assets[] | select(.name | endswith("-x86_64.pkg.tar.zst")) | "\(.browser_download_url) \(.digest)"' | head -1)
+    url=${asset%% *} sha=${asset##* sha256:}
+    if [[ -z $url || $url == null ]]; then
+      echo "warning: Network+ has no package released yet; skipped" >&2
+      exit 0
+    fi
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    pkg=$dir/${url##*/}
+    curl -fsSL -o "$pkg" "$url"
+    echo "$sha  $pkg" | sha256sum -c --quiet -
+    new=$(pacman -Qp "$pkg" | awk '{print $2}')
+    old=$(pacman -Q cosmic-applet-network-plus 2>/dev/null | awk '{print $2}')
+    if [[ -z $old ]] || (( $(vercmp "$new" "$old") > 0 )); then
+      # --overwrite: only its own files, in case they were copied in by hand
+      sudo pacman -U --noconfirm \
+        --overwrite /usr/bin/cosmic-connection-editor \
+        --overwrite '/usr/share/applications/io.github.ilikehamradio.*' \
+        --overwrite '/usr/share/cosmic-connection-editor/*' \
+        "$pkg"
+      # The panel starts it again
+      pkill -x cosmic-applet-network-plus 2>/dev/null || true
+    else
+      echo "Network+ $old is the latest release"
+    fi
+
+    # Swap the stock Network applet for Network+ in the panel, once: if
+    # Network+ is in a panel already, the panel is left as you have it.
+    panels=~/.config/cosmic
+    if ! grep -qs '"io.github.ilikehamradio.CosmicAppletNetworkPlus"' "$panels"/com.system76.CosmicPanel.*/v1/plugins_*; then
+      for f in /usr/share/cosmic/com.system76.CosmicPanel.*/v1/plugins_*; do
+        [[ -e $f ]] || continue
+        mine=$panels/${f#/usr/share/cosmic/}
+        [[ -e $mine ]] || install -D -m644 "$f" "$mine"
+      done
+      sed -i 's/"com\.system76\.CosmicAppletNetwork"/"io.github.ilikehamradio.CosmicAppletNetworkPlus"/' \
+        "$panels"/com.system76.CosmicPanel.*/v1/plugins_* 2>/dev/null || true
+    fi
+  ) || return 1
+
+  # COSMIC Settings runs nm-connection-editor to edit a connection. This shim,
+  # shipped in the Network+ package, sends that to cosmic-connection-editor and
+  # everything else to the real one; /usr/local/bin is ahead of /usr/bin on
+  # PATH. Remove /usr/local/bin/nm-connection-editor to undo.
+  if [[ -f /usr/share/cosmic-connection-editor/nm-connection-editor ]]; then
+    put_file --sudo /usr/local/bin/nm-connection-editor 755 \
+      < /usr/share/cosmic-connection-editor/nm-connection-editor
+  fi
+  return 0
+}
+
+task cosmic_greeter_fix cosmic "Login screen: Enter key fix with two+ monitors (rebuild)"
+task_cosmic_greeter_fix() {
+  # The greeter ignores Enter (and Backspace) with two or more monitors: it
+  # hands keyboard focus to a menu surface instead of the password box.
+  # pop-os/cosmic-greeter#589. Rebuild the installed version as a pacman
+  # package with the fix, the way Arch/Artix build it. Skipped once our patched
+  # build is installed, or when the repo version already has the fix. A repo
+  # update replaces it; run this task again to patch again.
+  have_pkg cosmic-greeter || { echo "cosmic-greeter is not installed; skipped"; return 0; }
+  pacman -Qi cosmic-greeter | grep -q '^Validated By *: None' && return 0
+  (
+  set -e
+  ver=$(pacman -Q cosmic-greeter | awk '{print $2}')   # e.g. 1:1.12.0-1
+  epoch=${ver%%:*} rest=${ver#*:} pkgver=${rest%-*} pkgrel=${rest##*-}
+  tag=epoch-$pkgver
+  build=$(mktemp -d)
+  trap 'rm -rf "$build"' EXIT
+  cat > "$build/cosmic-greeter-enter-fix.patch" <<'EOF'
+diff --git a/src/common.rs b/src/common.rs
+index 0a768cf..a1b92f3 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2,7 +2,7 @@ use cosmic::app::{Core, Task};
+ use cosmic::iced::core::SmolStr;
+ use cosmic::iced::event::wayland::{Event as WaylandEvent, OutputEvent, SessionLockEvent};
+ use cosmic::iced::event::{self};
+-use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers};
++use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
+ use cosmic::iced::platform_specific::shell::commands::blur::blur;
+ use cosmic::iced::runtime::core::window::Id as SurfaceId;
+ use cosmic::iced::runtime::platform_specific::wayland::CornerRadius;
+@@ -265,16 +265,23 @@ impl<M: From<Message> + Send + 'static> Common<M> {
+                 }
+             }
+             Message::Key(modifiers, key, text) => {
+-                // Uncaptured keys with only shift modifiers go to the password box
++                // Uncaptured keys with only shift modifiers go to the password box.
++                // With several outputs, keyboard focus can end up on a surface
++                // without the text input (pop-os/cosmic-greeter#589), so editing
++                // keys are handled here too; Enter is handled by the app, see
++                // `fallback_submit`.
++                let is_backspace = matches!(key, Key::Named(Named::Backspace));
+                 if !modifiers.logo()
+                     && !modifiers.control()
+                     && !modifiers.alt()
+-                    && matches!(key, Key::Character(_))
++                    && (matches!(key, Key::Character(_)) || is_backspace)
+                 {
+-                    if let Some(text) = text
+-                        && let Some((_, _, Some(value))) = &mut self.prompt_opt
+-                    {
+-                        value.push_str(&text);
++                    if let Some((_, _, Some(value))) = &mut self.prompt_opt {
++                        if is_backspace {
++                            value.pop();
++                        } else if let Some(text) = text {
++                            value.push_str(&text);
++                        }
+                     }
+
+                     if let Some(surface_id) = self.active_surface_id_opt
+@@ -487,6 +494,24 @@ impl<M: From<Message> + Send + 'static> Common<M> {
+ }
+
+ impl<M> Common<M> {
++    /// The password to submit when Enter reaches the app uncaptured: the
++    /// text input didn't have keyboard focus (another output's surface did,
++    /// pop-os/cosmic-greeter#589), so its `on_submit` never ran. `None` for
++    /// any other message, or when there is no text prompt.
++    pub fn fallback_submit(&self, message: &Message) -> Option<String> {
++        match message {
++            Message::Key(modifiers, Key::Named(Named::Enter), _)
++                if !modifiers.logo() && !modifiers.control() && !modifiers.alt() =>
++            {
++                match &self.prompt_opt {
++                    Some((_, _, Some(value))) => Some(value.clone()),
++                    _ => None,
++                }
++            }
++            _ => None,
++        }
++    }
++
+     fn update_battery(&mut self, mut percent: f64, on_battery: bool) {
+         percent = percent.clamp(0.0, 100.0);
+         self.on_battery = on_battery;
+diff --git a/src/greeter.rs b/src/greeter.rs
+index 2ca3ff2..a7b172c 100644
+--- a/src/greeter.rs
++++ b/src/greeter.rs
+@@ -1237,6 +1237,12 @@ impl cosmic::Application for App {
+                     self.send_request(Request::PostAuthMessageResponse { response: None });
+                 }
+
++                // Enter the password box didn't get: submit as its on_submit would
++                if !self.authenticating
++                    && let Some(value) = self.common.fallback_submit(&common_message)
++                {
++                    return self.update(Message::Auth(Some(value)));
++                }
+                 return self.common.update(common_message);
+             }
+             Message::OutputEvent(output_event, output) => {
+diff --git a/src/locker.rs b/src/locker.rs
+index 23f538c..14e951d 100644
+--- a/src/locker.rs
++++ b/src/locker.rs
+@@ -746,6 +746,12 @@ impl cosmic::Application for App {
+                     self.authenticating = false;
+                     self.common.prompt_opt = None;
+                 }
++                // Enter the password box didn't get: submit as its on_submit would
++                if !self.authenticating
++                    && let Some(value) = self.common.fallback_submit(&common_message)
++                {
++                    return self.update(Message::Submit(value));
++                }
+                 return self.common.update(common_message);
+             }
+             Message::OutputEvent(output_event, output) => {
+EOF
+  GIT_LFS_SKIP_SMUDGE=1 git clone --quiet --depth 1 --branch "$tag" \
+    https://github.com/pop-os/cosmic-greeter.git "$build/check"
+  if git -C "$build/check" apply -R --check "$build/cosmic-greeter-enter-fix.patch" 2>/dev/null; then
+    echo "cosmic-greeter $tag already has the Enter key fix"
+    exit 0
+  elif ! git -C "$build/check" apply --check "$build/cosmic-greeter-enter-fix.patch" 2>/dev/null; then
+    echo "warning: cosmic-greeter Enter key fix doesn't apply to $tag; skipped (see pop-os/cosmic-greeter#589)" >&2
+    exit 0
+  fi
+  pkg_install base-devel git git-lfs just rustup clang lld
+  # Keep the repo package's runtime deps
+  deps=$(LC_ALL=C pacman -Qi cosmic-greeter | sed -n 's/^Depends On *: //p')
+
+  cat > "$build/PKGBUILD" <<EOF
+pkgname=cosmic-greeter
+pkgver=$pkgver
+pkgrel=$pkgrel
+epoch=$epoch
+pkgdesc='COSMIC greeter for greetd'
+arch=(x86_64)
+url=https://github.com/pop-os/cosmic-greeter
+license=(GPL-3.0-only)
+groups=(cosmic)
+depends=($deps)
+makedepends=(cargo clang git git-lfs just lld)
+backup=(etc/greetd/cosmic-greeter.toml)
+source=(git+https://github.com/pop-os/cosmic-greeter.git#tag=$tag
+        cosmic-greeter-enter-fix.patch)
+b2sums=(SKIP SKIP)
+EOF
+  cat >> "$build/PKGBUILD" <<'EOF'
+
+prepare() {
+  cd cosmic-greeter
+  git lfs install --local
+  git remote add network-origin "${url}"
+  git lfs fetch network-origin
+  git lfs checkout
+  # Same as Arch/Artix: PAM service "login" instead of a custom one
+  git revert -n ef1253aa2393666bb2a0b0132b722f51ec7ebbf3
+  cargo fetch --locked
+  grep -q '^\[profile\.release\]' Cargo.toml || printf '\n[profile.release]\nlto = "thin"\n' >> Cargo.toml
+  patch -Np1 -i ../cosmic-greeter-enter-fix.patch
+}
+
+build() {
+  cd cosmic-greeter
+  RUSTFLAGS+=" -C link-arg=-fuse-ld=lld"
+  just build-release --frozen
+}
+
+package() {
+  cd cosmic-greeter
+  just rootdir="${pkgdir}" install
+  install -Dm 644 cosmic-greeter.toml -t "${pkgdir}"/etc/greetd/
+}
+EOF
+  cd "$build"
+  makepkg -s --noconfirm
+  sudo pacman -U --noconfirm "$build"/cosmic-greeter-[0-9]*.pkg.tar.*
+  echo "cosmic-greeter Enter key fix installed; it takes effect at the next login screen"
+  )
+}
+
+# =============================================================================
+# KDE Plasma (early: display manager, desktop, removing COSMIC and GNOME)
+# =============================================================================
+task plasma_sddm plasma "Login screen: SDDM (takes over from greetd)"
+task_plasma_sddm() {
+  # Install explicitly instead of relying on the ISO, and take over from greetd
+  # if COSMIC or GNOME was set up before (only one display manager can own the VT).
+  sudo rm -f /etc/dinit.d/boot.d/greetd /etc/dinit.d/boot.d/cosmic-greeter-daemon /etc/dinit.d/boot.d/gdm
+  dm_remove greetd-dinit gdm-dinit
+  pkg_install sddm sddm-dinit
+  if [[ ! -f /etc/dinit.d/sddm ]]; then
+    echo "ERROR: sddm-dinit did not install; no display manager is set to start." >&2
+    return 2
+  fi
+  [[ -e /etc/dinit.d/boot.d/sddm ]] || sudo dinitctl enable sddm
+}
+
+task plasma_desktop plasma "Install Plasma and its everyday apps"
+task_plasma_desktop() {
+  # The Plasma ISO ships these, but the COSMIC/GNOME setups remove all of KDE,
+  # so put back the desktop, its apps and the pieces that tie GTK apps, Wi-Fi,
+  # the wallet and the screen setup into Plasma.
+  pkg_install plasma dolphin konsole kate ark okular gwenview kcalc filelight spectacle \
+    kwalletmanager kwallet-pam kde-gtk-config breeze-gtk sddm-kcm plasma-nm print-manager \
+    xdg-desktop-portal-kde xdg-desktop-portal-gtk ffmpegthumbs kdegraphics-thumbnailers \
+    artix-sddm-theme artix-plasma-splash || return 2
+}
+
+task plasma_apps plasma "KDE extras: Partition Manager, Powerdevil, online accounts"
+task_plasma_apps() {
+  pkg_install partitionmanager powerdevil print-manager kio-gdrive kaccounts-integration kaccounts-providers
+}
+
+task plasma_cosmic_leftovers plasma "Remove COSMIC leftovers (config, SnapPea, Network+ shim)"
+task_plasma_cosmic_leftovers() {
+  # Undoes the COSMIC setup's files. Each step only acts on what's there, so
+  # this is a no-op on a machine that never had COSMIC.
+  # Login screen leftovers (greetd's own service went with the SDDM swap)
+  sudo rm -f /etc/dinit.d/cosmic-greeter-daemon /var/log/dinit/cosmic-greeter-daemon.log
+  sudo rm -f /etc/profile.d/cosmic-session-log.sh /etc/profile.d/dbus-user-bus.sh
+  sudo rm -f /usr/local/bin/nm-connection-editor   # Network+ editor shim
+
+  # polkit helper link COSMIC's agent needed (only ours: no package owns it)
+  if [[ -L /usr/libexec/polkit-agent-helper-1 ]] && ! pacman -Qo /usr/libexec/polkit-agent-helper-1 &>/dev/null; then
+    sudo rm -f /usr/libexec/polkit-agent-helper-1
+  fi
+
+  # Network+ connection editor copied in by hand before it was packaged
+  local f pam
+  for f in /usr/bin/cosmic-connection-editor /usr/share/applications/io.github.ilikehamradio.CosmicConnectionEditor.desktop; do
+    [[ -e $f ]] && ! pacman -Qo "$f" &>/dev/null && sudo rm -f "$f"
+  done
+
+  # pam_gnome_keyring lines added for greetd's login service. KWallet unlocks
+  # through kwallet-pam under SDDM instead.
+  for pam in /etc/pam.d/login /etc/pam.d/greetd; do
+    [[ -f $pam ]] || continue
+    if grep -qxE 'auth       optional     pam_gnome_keyring\.so|session    optional     pam_gnome_keyring\.so auto_start|password   optional     pam_gnome_keyring\.so' "$pam"; then
+      sudo sed -i -E '/^(auth       optional     pam_gnome_keyring\.so|session    optional     pam_gnome_keyring\.so auto_start|password   optional     pam_gnome_keyring\.so)$/d' "$pam"
+      echo "removed pam_gnome_keyring from $pam"
+    fi
+    # The backup is now redundant
+    [[ -f $pam.bak ]] && sudo cmp -s "$pam" "$pam.bak" && sudo rm -f "$pam.bak"
+  done
+
+  # Network manager: drop the stale VPN prompt fields COSMIC's applet stored,
+  # which make NetworkManager reuse an old MFA challenge and fail the login
+  if sudo grep -qsE '^x-(vpn-message|dynamic-challenge)' /etc/NetworkManager/system-connections/*.nmconnection; then
+    sudo sed -i -E '/^x-(vpn-message|dynamic-challenge)/d' /etc/NetworkManager/system-connections/*.nmconnection
+    sudo nmcli connection reload
+  fi
+
+  # SnapPea (installed with "just install", so no package tracks it)
+  if [[ -x /usr/bin/snappea || -f /usr/share/applications/io.github.hojjatabdollahi.snappea.desktop ]]; then
+    sudo rm -f /usr/bin/snappea /usr/bin/snappea-edit \
+      /usr/share/applications/io.github.hojjatabdollahi.snappea{,.edit}.desktop \
+      /usr/share/metainfo/io.github.hojjatabdollahi.snappea.metainfo.xml \
+      /usr/share/icons/hicolor/scalable/apps/io.github.hojjatabdollahi.snappea.svg \
+      /usr/share/xdg-desktop-portal/portals/snappea.portal \
+      /usr/share/dbus-1/services/io.github.hojjatabdollahi.snappea.service
+    if [[ -d ~/.local/src/snappea/snappea/data/icons/scalable/actions ]]; then
+      for f in ~/.local/src/snappea/snappea/data/icons/scalable/actions/*.svg; do
+        sudo rm -f "/usr/share/icons/hicolor/scalable/actions/${f##*/}"
+      done
+    fi
+    sudo gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null
+    sudo update-desktop-database -q /usr/share/applications 2>/dev/null
+    echo "removed SnapPea"
+  fi
+  rm -rf ~/.local/src/snappea
+  rmdir ~/.local/src 2>/dev/null
+
+  # Portal config SnapPea wrote. portals.conf was a copy of cosmic-portals.conf;
+  # left in place it makes the portal skip KDE's file pickers and screenshots.
+  rm -f ~/.config/xdg-desktop-portal/cosmic-portals.conf ~/.config/xdg-desktop-portal/portals.conf.cosmic
+  grep -qs 'default=cosmic' ~/.config/xdg-desktop-portal/portals.conf && rm -f ~/.config/xdg-desktop-portal/portals.conf
+  rmdir ~/.config/xdg-desktop-portal 2>/dev/null
+
+  # COSMIC's Flatpak remote and anything installed from it
+  if flatpak remotes --user --columns=name 2>/dev/null | grep -qx cosmic; then
+    local cosmic_apps
+    cosmic_apps=$(flatpak list --user --app --columns=application,origin 2>/dev/null | awk '$2 == "cosmic" { print $1 }')
+    [[ -n $cosmic_apps ]] && flatpak uninstall --user -y --noninteractive $cosmic_apps
+    flatpak remote-delete --user --force cosmic
+  fi
+
+  # GTK theme files COSMIC generated. They override Breeze's colors in every
+  # GTK app; Plasma's GTK settings module writes its own on the next login.
+  for f in ~/.config/gtk-3.0/gtk.css ~/.config/gtk-3.0/gtk-dark.css ~/.config/gtk-4.0/gtk.css ~/.config/gtk-4.0/gtk-dark.css; do
+    [[ "$(head -1 "$f" 2>/dev/null)" == '/* GENERATED BY COSMIC */' ]] && rm -f "$f"
+  done
+  rm -rf ~/.config/gtk-4.0/cosmic
+
+  # File associations pointing at COSMIC apps (KDE defaults are set later)
+  rm -f ~/.config/cosmic-mimeapps.list
+  if grep -qs 'com\.system76\.Cosmic' ~/.config/mimeapps.list; then
+    sed -i -E 's/com\.system76\.Cosmic[A-Za-z]*\.desktop;?//g; /^[^=[]+=$/d' ~/.config/mimeapps.list
+  fi
+
+  # COSMIC config, state, data and cache (panel, dock, theme, session log, launcher)
+  rm -rf ~/.config/cosmic ~/.config/cosmic-initial-setup-done \
+    ~/.local/state/cosmic ~/.local/state/cosmic-comp ~/.local/state/cosmic-session.log* \
+    ~/.local/share/cosmic ~/.local/share/pop-launcher ~/.cache/cosmic-*
+  return 0
+}
+
+task plasma_remove_gnome plasma "Remove GNOME (keeps GNOME Boxes)"
+task_plasma_remove_gnome() {
+  # Before COSMIC's packages: tuigreet needs greetd, which that step removes.
+  if in_desktop GNOME; then
+    note "Still in GNOME: skipped removing GNOME. Reboot, pick Plasma at the SDDM login screen, and run the toolbox again."
+    return 0
+  fi
+  mark_explicit gnome-boxes
+  remove_gnome gnome-boxes || return 1
+  rm -f ~/.config/xdg-desktop-portal/portals.conf.cosmic
+  [[ -n $REMOVED ]] && note "GNOME removed. Apps that kept sign-ins in gnome-keyring (browsers, Nextcloud, gh) will ask you to sign in once; KWallet stores them from now on."
+  return 0
+}
+
+task plasma_remove_cosmic plasma "Remove COSMIC packages, greetd and gnome-keyring"
+task_plasma_remove_cosmic() {
+  # After Plasma is installed, so -s never takes a library KDE still needs.
+  # Skipped while logged into COSMIC (or GNOME, which logs in through the same
+  # greetd). gnome-keyring goes too: under Plasma, KWallet is the secret store,
+  # and two services claiming org.freedesktop.secrets fight over it. Its data
+  # in ~/.local/share/keyrings is kept.
+  if in_desktop COSMIC || in_desktop GNOME; then
+    note "Still in ${XDG_CURRENT_DESKTOP}: skipped removing COSMIC. Reboot, pick Plasma at the SDDM login screen, and run the toolbox again."
+    return 0
+  fi
+  local cosmic_pkgs p
+  cosmic_pkgs=$( { pacman -Qqg cosmic 2>/dev/null; \
+    printf '%s\n' cosmic-session cosmic-greeter greetd greetd-agreety greetd-dinit pop-launcher \
+      xdg-desktop-portal-cosmic cosmic-applet-network-plus gnome-keyring seahorse; } \
+    | sort -u | while read -r p; do pacman -Q "$p" &>/dev/null && echo "$p"; done )
+  if [[ -n $cosmic_pkgs ]]; then
+    if ! sudo pacman -Rns --noconfirm $cosmic_pkgs; then
+      # Something else needs one of them: remove the rest one by one
+      for p in $cosmic_pkgs; do
+        pacman -Q "$p" &>/dev/null || continue
+        sudo pacman -Rns --noconfirm "$p" || echo "warning: kept $p (something else needs it)" >&2
+      done
+    fi
+    drop_orphans
+    note "COSMIC removed. Apps that kept sign-ins in gnome-keyring (browsers, Nextcloud, gh) will ask you to sign in once; KWallet stores them from now on."
+  fi
+  # Config greetd left behind (pacman keeps edited files as .pacsave)
+  have_pkg greetd || sudo rm -rf /etc/greetd
+  return 0
+}
+
+task plasma_restore_config plasma "Restore KDE config backed up by the COSMIC/GNOME setup"
+task_plasma_restore_config() {
+  # Only files that are missing now, so anything Plasma has written since is
+  # kept. (KDE data in ~/.local/share had no backup, so the wallet starts
+  # fresh: name it "kdewallet", use your login password and Blowfish, and
+  # kwallet-pam opens it at login.)
+  local backup f
+  for backup in ~/.config.pre-cosmic ~/.config.pre-gnome; do
+    [[ -d $backup ]] || continue
+    (cd "$backup" && for f in arkrc baloofileinformationrc baloofilerc dolphinrc gwenviewrc \
+      kactivitymanagerdrc kactivitymanagerd-statsrc kate kate-externaltoolspluginrc katerc kateschemarc \
+      katevirc kcminputrc kconf_updaterc kded5rc kdedefaults kdeglobals kglobalshortcutsrc kiorc konsolerc \
+      konsolesshconfig konversationrc kservicemenurc ksmserverrc ktimezonedrc ktrashrc kwalletrc \
+      kwinoutputconfig.json kwinrc kwinrulesrc kwriterc okularpartrc okularrc plasma-localerc \
+      plasmanotifyrc plasma-org.kde.plasma.desktop-appletsrc plasmaparc plasmashellrc plasma-welcomerc \
+      plasma-workspace powermanagementprofilesrc spectaclerc Trolltech.conf xdg-desktop-portal-kderc \
+      bluedevilglobalrc emaildefaults KDE plasma-nm powerdevil.notifyrc powerdevilrc session \
+      gtkrc gtkrc-2.0 xsettingsd; do
+        [[ -e $f && ! -e ~/.config/$f ]] && cp -a "$f" ~/.config/ && echo "restored ~/.config/$f"
+      done)
+  done
+  return 0
+}
+
+# =============================================================================
+# GNOME (early: desktop, login screen, keyring, settings)
+# =============================================================================
+task gnome_desktop gnome "Install GNOME (gnome-session-sysvinit, no GDM)"
+task_gnome_desktop() {
+  # GDM can't run here: gnome-session-sysvinit conflicts with it (GDM needs
+  # systemd for its login screen). Take it out if it was installed, since
+  # --noconfirm answers "no" to removing a conflict and the install would fail.
+  dm_remove gdm-dinit gdm
+  sudo rm -f /etc/dinit.d/boot.d/gdm
+  # The whole gnome group except gdm, gnome-remote-desktop (needs systemd),
+  # gnome-software (Haul replaces it), epiphany (Brave is the browser) and
+  # gnome-tour
+  pkg_install $(pacman -Sgq gnome | grep -vxE 'gdm|gnome-remote-desktop|gnome-software|epiphany|gnome-tour') \
+    gnome-session-sysvinit gnome-shell-extensions gnome-tweaks file-roller seahorse gnome-keyring
+  if [[ ! -x /usr/lib/gnome-session-init-worker || ! -x /usr/bin/gnome-shell ]]; then
+    echo "ERROR: GNOME or gnome-session-sysvinit did not install; leaving the login screen alone." >&2
+    return 2
+  fi
+  backup_config pre-gnome
+}
+
+task gnome_esettingsd gnome "Date & Time and device name panels (esettingsd)"
+task_gnome_esettingsd() {
+  # Date & Time (time zone, automatic time) and the device name in About use
+  # systemd's timedated/hostnamed, which esettingsd provides here. It provides
+  # localed too, so it replaces blocaled (both ship the same D-Bus service file).
+  have_pkg esettingsd && return 0
+  have_pkg blocaled && sudo pacman -Rdd --noconfirm blocaled
+  pkg_install esettingsd || pkg_install blocaled
+}
+
+task gnome_greeter gnome "Login screen: greetd + tuigreet on VT 7"
+task_gnome_greeter() {
+  dm_remove sddm-dinit
+  pkg_install greetd greetd-dinit greetd-tuigreet
+  if [[ ! -f /etc/dinit.d/greetd ]] || ! command -v tuigreet &>/dev/null; then
+    echo "ERROR: greetd-dinit or tuigreet did not install; leaving the current display manager alone." >&2
+    return 2
+  fi
+  # Where tuigreet remembers the last user and session. Its tmpfiles rule only
+  # makes it at the next boot.
+  sudo install -d -m 755 -o greeter -g greeter /var/cache/tuigreet
+  # No "service" line: greetd logs you in through PAM's "greetd" (/etc/pam.d/greetd)
+  if ! grep -q tuigreet /etc/greetd/config.toml 2>/dev/null; then
+    [[ -f /etc/greetd/config.toml ]] && sudo cp /etc/greetd/config.toml /etc/greetd/config.toml.bak
+    put_file --sudo /etc/greetd/config.toml <<'EOF'
+[terminal]
+vt = 7
+
+[default_session]
+command = "tuigreet --time --remember --remember-session --asterisks"
+user = "greeter"
+EOF
+  fi
+  # Swap SDDM / COSMIC's greeter for greetd + tuigreet at boot
+  sudo rm -f /etc/dinit.d/boot.d/cosmic-greeter-daemon
+  greetd_at_boot
+  note "The tuigreet login screen takes over at the next reboot: pick GNOME with F3."
+}
+
+task gnome_keyring gnome "Unlock gnome-keyring at login (PAM + session bus)"
+task_gnome_keyring() {
+  # GDM's PAM setup would do this; greetd's doesn't. gnome-session re-execs
+  # through a login shell, which dbus_user_bus points at dinit's user bus.
+  pkg_install seahorse gnome-keyring
+  greetd_pam_keyring
+  dbus_user_bus
+  keyring_name_note
+}
+
+task gnome_portals gnome "Portals: move COSMIC's portals.conf aside"
+task_gnome_portals() {
+  # Screenshots, screen sharing and file pickers go through GNOME's portals.
+  # COSMIC's ~/.config/xdg-desktop-portal/portals.conf (COSMIC + SnapPea) would
+  # win over GNOME's own settings, so it's moved aside; the COSMIC setup puts
+  # it back.
+  local portals=~/.config/xdg-desktop-portal/portals.conf
+  grep -qs cosmic "$portals" && mv -f "$portals" "$portals.cosmic"
+  return 0
+}
+
+task gnome_settings gnome "Center new windows; Files 'Delete Permanently' menu item"
+task_gnome_settings() {
+  # Each is set once, only while it's still at GNOME's default, so anything you
+  # change afterwards is kept. Needs a session bus.
+  if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} ]]; then
+    note "GNOME settings need a session bus: run the toolbox again from inside GNOME."
+    return 0
+  fi
+  [[ -n $(dconf read /org/gnome/mutter/center-new-windows) ]] \
+    || gsettings set org.gnome.mutter center-new-windows true
+  [[ -n $(dconf read /org/gnome/nautilus/preferences/show-delete-permanently) ]] \
+    || gsettings set org.gnome.nautilus.preferences show-delete-permanently true
+  return 0
+}
+
+task gnome_shred gnome "Files: right-click > Scripts > Shred (secure delete)"
+task_gnome_shred() {
+  # Note: shred can't reliably destroy data on SSDs or copy-on-write filesystems (btrfs/ZFS).
+  pkg_install zenity
+  put_file ~/.local/share/nautilus/scripts/'Shred (secure delete)' 755 <<'EOF'
+#!/bin/sh
+[ $# -gt 0 ] || exit 0
+zenity --question --icon=dialog-warning --title="Shred" \
+  --text="Shred $# file(s)? This cannot be undone." || exit 0
+for f; do [ -f "$f" ] && shred -u -z -n 3 -- "$f"; done
+EOF
+  return 0
+}
+
+task gnome_apps gnome "GParted partition editor"
+task_gnome_apps() { pkg_install gparted; }
+
+# =============================================================================
+# General: apps, services and tweaks for any desktop
+# =============================================================================
+task flatpak general "Flatpak with the Flathub remote"
+task_flatpak() {
+  pkg_install flatpak
+  sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+}
+
+FLATPAK_APPS=(com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.codium io.github.seadve.Kooha
+  com.etlegacy.ETLegacy com.github.unrud.VideoDownloader it.mijorus.gearlever com.github.tchx84.Flatseal
+  io.dbeaver.DBeaverCommunity com.spotify.Client com.slack.Slack com.nextcloud.desktopclient.nextcloud
+  com.valvesoftware.Steam net.lutris.Lutris org.signal.Signal)
+task flatpak_apps general "Flatpak apps (VSCodium, Steam, Signal, Spotify, ... ${#FLATPAK_APPS[@]} apps)"
+task_flatpak_apps() {
+  pkg_install flatpak
+  sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+  flatpak_install "${FLATPAK_APPS[@]}"
+  grep -q "alias gearlever=" ~/.bashrc 2>/dev/null || echo "alias gearlever='flatpak run it.mijorus.gearlever'" >> ~/.bashrc
+  return 0
+}
+
+task devtools general "Dev SDKs and tools (Rust, .NET, Node, JDK, LibreOffice, VLC, ...)"
+task_devtools() {
+  pkg_install rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 aspnet-targeting-pack \
+    jdk-openjdk libreoffice-fresh system-config-printer traceroute ntfs-3g unzip sshpass vlc vlc-plugins-extra \
+    7zip unrar
+  # Default Rust toolchain
+  rustup default &>/dev/null || rustup default stable
+}
+
+task haul general "Haul app store (pacman, AUR, Flatpak, AppImage)"
+task_haul() {
+  # Haul replaces COSMIC Store / GNOME Software, which only do Flatpak here
+  # (there's no PackageKit)
+  have_pkg cosmic-store && sudo pacman -Rs --noconfirm cosmic-store
+  have_pkg gnome-software && sudo pacman -Rs --noconfirm gnome-software
+  # Prebuilt package from its continuous release, checked against the SHA-256
+  # GitHub publishes. Skipped when any Haul is installed; after that Haul
+  # updates itself.
+  command -v haul &>/dev/null && return 0
+  pkg_install curl jq
+  local asset url sha dir pkg rc=0
+  asset=$(curl -fsSL https://api.github.com/repos/ilikehamradio/haul/releases/tags/continuous \
+    | jq -r '.assets[] | select(.name | endswith("-x86_64.pkg.tar.zst")) | "\(.browser_download_url) \(.digest)"' | head -1)
+  url=${asset%% *}
+  sha=${asset##* sha256:}
+  # The download directory is kept in its own variable: with no URL,
+  # "dirname" of the package path would be /tmp itself
+  dir=$(mktemp -d)
+  pkg=$dir/${url##*/}
+  if [[ -n $url && $url != null ]] && curl -fsSL -o "$pkg" "$url" && echo "$sha  $pkg" | sha256sum -c --quiet -; then
+    sudo pacman -U --needed --noconfirm "$pkg" || rc=1
+  else
+    echo "warning: could not download or verify Haul; skipped" >&2
+    rc=1
+  fi
+  rm -rf "$dir"
+  return $rc
+}
+
+task power general "Power profiles (power-profiles-daemon, TLP)"
+task_power() {
+  pkg_install tlp power-profiles-daemon power-profiles-daemon-dinit
+  enable_svc power-profiles-daemon
+}
+
+task backlight general "Remember screen brightness across reboots"
+task_backlight() {
+  # dinit has no systemd-backlight equivalent and the desktops don't restore
+  # it, so the panel comes up at the firmware default every boot. Save at
+  # shutdown, restore at boot, never below 5% so the screen can't come up black.
+  sudo install -d /var/lib/backlight
+  put_file --sudo /usr/local/lib/backlight-state 755 <<'EOF'
+#!/bin/sh
+# usage: backlight-state save|restore
+dir=/var/lib/backlight
+for dev in /sys/class/backlight/*; do
+  [ -e "$dev/brightness" ] || continue
+  name=${dev##*/}
+  case $1 in
+    save) cat "$dev/brightness" > "$dir/$name" ;;
+    restore)
+      [ -f "$dir/$name" ] || continue
+      max=$(cat "$dev/max_brightness"); val=$(cat "$dir/$name")
+      min=$((max / 20))
+      [ "$val" -lt "$min" ] && val=$min
+      [ "$val" -gt "$max" ] && val=$max
+      echo "$val" > "$dev/brightness" ;;
+  esac
+done
+exit 0
+EOF
+  put_file --sudo /etc/dinit.d/backlight <<'EOF'
+type         = scripted
+command      = /usr/local/lib/backlight-state restore
+stop-command = /usr/local/lib/backlight-state save
+EOF
+  # Seed with the current level the first time only
+  compgen -G '/var/lib/backlight/*' >/dev/null || sudo /usr/local/lib/backlight-state save
+  [[ -e /etc/dinit.d/boot.d/backlight ]] || sudo dinitctl enable backlight
+}
+
+task ufw general "UFW firewall, on at boot"
+task_ufw() {
+  pkg_install ufw ufw-dinit
+  enable_svc ufw
+}
+
+task numlock general "Num Lock on at startup (consoles, login screen, desktop)"
+task_numlock() {
+  # Text consoles and tuigreet's VT
+  pkg_install kbd
+  put_file --sudo /usr/local/lib/numlock-on 755 <<'EOF'
+#!/bin/sh
+# Turn Num Lock on for the text consoles (and a login screen running on one)
+for tty in /dev/tty1 /dev/tty2 /dev/tty3 /dev/tty4 /dev/tty5 /dev/tty6 /dev/tty7; do
+  [ -e "$tty" ] && setleds -D +num < "$tty" 2>/dev/null
+done
+exit 0
+EOF
+  put_file --sudo /etc/dinit.d/numlock <<'EOF'
+type    = scripted
+command = /usr/local/lib/numlock-on
+EOF
+  [[ -e /etc/dinit.d/boot.d/numlock ]] || sudo dinitctl enable numlock
+
+  # COSMIC: cosmic-comp defaults to off. The system-wide default covers the
+  # login screen (the greeter runs its own cosmic-comp) and new users; the
+  # per-user file is only written if Settings hasn't already saved a choice.
+  if have_pkg cosmic-comp; then
+    put_file --sudo --keep /usr/share/cosmic/com.system76.CosmicComp/v1/keyboard_config <<'EOF'
+(
+    numlock_state: BootOn,
+)
+EOF
+    put_file --keep ~/.config/cosmic/com.system76.CosmicComp/v1/keyboard_config <<'EOF'
+(
+    numlock_state: BootOn,
+)
+EOF
+  fi
+
+  # SDDM's login screen
+  if have_pkg sddm; then
+    put_file --sudo /etc/sddm.conf.d/10-numlock.conf <<'EOF'
+[General]
+Numlock=on
+EOF
+  fi
+
+  # Plasma: NumLock=0 means "turn on" at Plasma startup. Only while unset, so a
+  # choice made in System Settings is kept.
+  if have_pkg plasma-workspace; then
+    if command -v kwriteconfig6 &>/dev/null; then
+      [[ -n $(kreadconfig6 --file kcminputrc --group Keyboard --key NumLock 2>/dev/null) ]] \
+        || kwriteconfig6 --file kcminputrc --group Keyboard --key NumLock 0
+    fi
+  fi
+
+  # GNOME: on at login, and remember the state from then on
+  if have_pkg gnome-shell; then
+    if [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]]; then
+      gsettings set org.gnome.desktop.peripherals.keyboard remember-numlock-state true
+      gsettings set org.gnome.desktop.peripherals.keyboard numlock-state true
+    else
+      note "GNOME's Num Lock setting needs a session bus: run the toolbox again from inside GNOME."
+    fi
+  fi
+  return 0
+}
+
+task wacom general "Remove the KDE wacomtablet package"
+task_wacom() { have_pkg wacomtablet && sudo pacman -R --noconfirm wacomtablet; return 0; }
+
+task openvpn general "OpenVPN support for NetworkManager"
+task_openvpn() { pkg_install networkmanager-openvpn; }
+
+task wget general "wget"
+task_wget() { pkg_install wget; }
+
+task kvm general "Basic VM support: KVM/QEMU, libvirt, virt-manager, GNOME Boxes"
+task_kvm() {
+  pkg_install spice-gtk spice-vdagent virt-manager gnome-boxes libvirt libvirt-dinit
+  enable_svc virtlogd libvirtd
+  add_groups kvm libvirt wheel storage
+}
+
+task quickemu general "Quickemu (quick Windows, macOS and Linux VMs)"
+task_quickemu() {
+  command -v quickemu &>/dev/null && return 0
+  # From the repos when it's there, else the AUR
+  if pacman -Si quickemu &>/dev/null; then
+    pkg_install quickemu
+  else
+    aur_install quickemu
+  fi
+}
+
+task virtualbox general "VirtualBox"
+task_virtualbox() {
+  pkg_install virtualbox \
+    $([[ $(uname -r) == *"-arch"* ]] && echo "virtualbox-host-modules-arch" || echo "virtualbox-host-dkms linux-headers")
+  lsmod | grep -q "^vboxdrv " || sudo modprobe vboxdrv vboxnetadp vboxnetflt || true
+  printf 'vboxdrv\nvboxnetadp\nvboxnetflt\n' | put_file --sudo /etc/modules-load.d/virtualbox.conf
+  add_groups vboxusers
+}
+
+task printing general "Printing: CUPS, network printer discovery, auto queues"
+task_printing() {
+  # CUPS discovers IPP printers over Avahi. ipp-usb's udev rule starts itself
+  # when a USB printer is plugged in. cups-browsed (AUR) creates the permanent
+  # queues Mint shows in the printer list.
+  pkg_install \
+    cups cups-dinit cups-filters ghostscript \
+    avahi avahi-dinit nss-mdns \
+    cups-pk-helper \
+    ipp-usb
+  enable_svc avahi-daemon cupsd
+  grep -q "mdns_minimal" /etc/nsswitch.conf || sudo sed -i 's/hosts: \(.*\)dns/hosts: \1mdns_minimal [NOTFOUND=return] dns/' /etc/nsswitch.conf
+  add_groups lp
+
+  have_pkg cups-browsed-git || aur_install cups-browsed-git || return 1
+  put_file --sudo /etc/dinit.d/cups-browsed <<'EOF'
+type            = process
+command         = /usr/bin/cups-browsed
+depends-on      = cupsd
+waits-for       = avahi-daemon
+waits-for       = network.target
+smooth-recovery = true
+EOF
+  # Add these settings unless the conf already sets them
+  ensure_line /etc/cups/cups-browsed.conf "BrowseRemoteProtocols dnssd"
+  ensure_line /etc/cups/cups-browsed.conf "CreateIPPPrinterQueues All"
+  enable_svc cups-browsed
+}
+
+task syncthing general "Syncthing and SyncThingy tray app"
+task_syncthing() {
+  pkg_install syncthing-dinit syncthing && flatpak_install com.github.zocker_160.SyncThingy
+}
+
+task appimagetool general "appimagetool (build AppImages)"
+task_appimagetool() {
+  # Continues on individual failures. Skipped when already installed.
+  [[ -x /usr/local/lib/appimagetool/appimagetool.AppImage && -x /usr/local/bin/appimagetool ]] && return 0
+  local ok=0 tmp
+  _fail() { echo "warning: $*" >&2; ok=1; }
+
+  pkg_install squashfs-tools fuse2 fuse3 curl \
+    || _fail "pacman could not install squashfs-tools/fuse2/fuse3/curl"
+  [[ -f /etc/modules-load.d/fuse.conf ]] || echo fuse | sudo tee /etc/modules-load.d/fuse.conf >/dev/null \
+    || _fail "could not write /etc/modules-load.d/fuse.conf"
+  sudo modprobe fuse \
+    || _fail "modprobe fuse failed (continuing; wrapper uses APPIMAGE_EXTRACT_AND_RUN)"
+  sudo mkdir -p /usr/local/lib/appimagetool /usr/local/bin \
+    || _fail "could not create /usr/local/{lib/appimagetool,bin}"
+
+  tmp=$(mktemp)
+  if curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+       -o "$tmp"; then
+    sudo install -m 755 "$tmp" /usr/local/lib/appimagetool/appimagetool.AppImage \
+      || _fail "could not install appimagetool.AppImage into /usr/local/lib"
+  else
+    _fail "download of appimagetool continuous AppImage failed"
+  fi
+  rm -f "$tmp"
+
+  put_file --sudo /usr/local/bin/appimagetool 755 <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+exec /usr/local/lib/appimagetool/appimagetool.AppImage "$@"
+EOF
+  rm -f "${HOME}/.local/bin/appimagetool"
+
+  command -v appimagetool >/dev/null 2>&1 || _fail "appimagetool not on PATH after install"
+  command -v mksquashfs >/dev/null 2>&1 || _fail "mksquashfs not on PATH after install"
+  appimagetool --version >/dev/null 2>&1 || _fail "appimagetool --version failed"
+  [[ -e /dev/fuse ]] || _fail "/dev/fuse missing (packaging can still work via extract-and-run)"
+
+  if (( ok == 0 )); then
+    echo "appimagetool: OK ($(command -v appimagetool))"
+  else
+    echo "appimagetool: completed with warnings" >&2
+  fi
+  return 0
+}
+
+task chrony general "Network time sync (chrony)"
+task_chrony() {
+  # Without NTP the clock drifts and captchas / MFA codes fail
+  pkg_install chrony chrony-dinit
+  if [[ ! -e /etc/dinit.d/boot.d/chronyd ]]; then
+    enable_svc chronyd && sleep 2 && sudo chronyc burst 4/4 && sudo chronyc makestep && chronyc tracking
+  fi
+  return 0
+}
+
+task rclone general "rclone (Proton Drive and other cloud storage)"
+task_rclone() { pkg_install rclone; }
+
+task ollama general "Ollama local AI, Vulkan + iGPU, as a user service"
+task_ollama() {
+  # Vulkan plus the iGPU flag: Ollama finds an AMD iGPU (e.g. 780M) and skips it
+  # unless both are set. User dinit reads ~/.config/dinit.d before
+  # /etc/dinit.d/user, so both copies are installed.
+  command -v ollama >/dev/null || curl -fsSL https://ollama.com/install.sh | sh || return 1
+
+  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/dinit.d" changed= dest
+  mkdir -p "$cfg/boot.d"
+  for dest in /etc/dinit.d/user "$cfg"; do
+    local run=()
+    [[ $dest == /etc/* ]] && run=(--sudo)
+    put_file "${run[@]}" "$dest/ollama.env" <<'EOF' && changed=1
+OLLAMA_VULKAN=1
+OLLAMA_IGPU_ENABLE=1
+EOF
+    put_file "${run[@]}" "$dest/ollama" <<'EOF' && changed=1
+type            = process
+command         = /usr/bin/env OLLAMA_VULKAN=1 OLLAMA_IGPU_ENABLE=1 /usr/local/bin/ollama serve
+env-file        = ollama.env
+restart         = false
+smooth-recovery = true
+log-type        = buffer
+EOF
+  done
+  [[ -L $cfg/boot.d/ollama ]] || ln -sfn ../ollama "$cfg/boot.d/ollama"
+
+  # Reload the running service only when its files changed
+  if [[ -n $changed ]] && dinitctl status ollama >/dev/null 2>&1; then
+    dinitctl rm-dep waits-for boot ollama 2>/dev/null || true
+    dinitctl stop ollama || true
+    dinitctl unload ollama || true
+    dinitctl start ollama
+    dinitctl add-dep waits-for boot ollama 2>/dev/null || true
+  fi
+  return 0
+}
+
+task paru general "paru AUR helper, with clean chroot builds"
+task_paru() {
+  ensure_paru || return 1
+  # Native chroot build support via artools isolation shims
+  pkg_install artools-pkg
+  [[ -e /usr/local/bin/makechrootpkg ]] || sudo ln -sf /usr/bin/mkchrootpkg /usr/local/bin/makechrootpkg
+  [[ -e /usr/local/bin/mkarchroot ]] || sudo ln -sf /usr/bin/mkchroot /usr/local/bin/mkarchroot
+  # arch-nspawn: artools' chroot-run without pacman's CheckSpace. chroot-run
+  # doesn't make the chroot's / a mount point, so pacman's free-space check
+  # fails and every chroot build stops. The host's pacman.conf keeps CheckSpace.
+  [[ -L /usr/local/bin/arch-nspawn ]] && sudo rm /usr/local/bin/arch-nspawn
+  put_file --sudo /usr/local/bin/arch-nspawn 755 <<'EOF'
+#!/bin/bash
+args=() conf=
+while (( $# )); do
+  if [[ $1 == -C && -n $2 ]]; then
+    conf=$(mktemp)
+    sed '/^[[:space:]]*CheckSpace/d' "$2" > "$conf"
+    args+=(-C "$conf")
+    shift 2
+  else
+    args+=("$1")
+    shift
+  fi
+done
+chroot-run "${args[@]}"
+rc=$?
+[[ -n $conf ]] && rm -f "$conf"
+exit $rc
+EOF
+  # Add each paru option under [options] unless paru.conf already sets it
+  local opt
+  for opt in PgpFetch Devel Provides "DevelSuffixes = -git -cvs -svn -bzr -darcs -always -hg -fossil" \
+             UseAsk SaveChanges CleanAfter UpgradeMenu Chroot; do
+    ensure_option /etc/paru.conf "$opt"
+  done
+  return 0
+}
+
+task starship general "Starship shell prompt"
+task_starship() {
+  pkg_install starship
+  mkdir -p ~/.config
+  grep -q "starship init bash" ~/.bashrc 2>/dev/null || echo 'eval "$(starship init bash)"' >> ~/.bashrc
+  # Only written if you have no starship.toml yet, so your edits are kept
+  put_file --keep ~/.config/starship.toml << 'EOF'
+"$schema" = 'https://starship.rs/config-schema.json'
+format = """
+┌─$username$hostname$directory$git_branch$git_status$rust$python$nodejs$java$package
+└─▪ """
+
+[username]
+format = "[$user]($style)"
+style_user = "bold green"
+style_root = "bold red"
+show_always = true
+
+[hostname]
+format = "[@$hostname]($style)"
+style = "green"
+ssh_only = false
+
+[directory]
+format = "[ $path]($style)[$read_only]($read_only_style)"
+style = "cyan"
+truncation_length = 4
+truncate_to_repo = true
+
+[git_branch]
+format = "[ $symbol$branch]($style)"
+symbol = "±"
+style = "bold green"
+
+[git_status]
+format = "[$all_status$ahead_behind]($style)"
+style = "bold yellow"
+conflicted = " ✗"
+ahead = " ⇡${count}"
+behind = " ⇣${count}"
+diverged = " ⇕⇡${ahead_count}⇣${behind_count}"
+untracked = " ?"
+stashed = " $"
+modified = " !"
+staged = " +"
+renamed = " »"
+deleted = " ✘"
+
+[rust]
+format = "[ $symbol$version]($style)"
+style = "bold red"
+
+[python]
+format = "[ $symbol$version]($style)"
+style = "bold yellow"
+detect_files = ["requirements.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile", ".python-version"]
+detect_extensions = ["py"]
+detect_folders = [".venv", "venv"]
+
+[nodejs]
+format = "[ $symbol$version]($style)"
+style = "bold green"
+
+[java]
+format = "[ $symbol$version]($style)"
+style = "bold red"
+
+[package]
+format = "[ $symbol$version]($style)"
+style = "bold blue"
+
+[line_break]
+disabled = true
+EOF
+  return 0
+}
+
+task session_fixes general "Desktop fixes: Flatpak GTK_MODULES, X11 session bus address"
+task_session_fixes() {
+  # Flatpak apps complain about canberra-gtk-module
+  command -v flatpak &>/dev/null && flatpak override --user --unset-env=GTK_MODULES
+  # DBUS_SESSION_BUS_ADDRESS set to "disabled:" in X11 sessions
+  grep -q "DBUS_SESSION_BUS_ADDRESS" ~/.xprofile 2>/dev/null \
+    || echo 'export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID/bus' >> ~/.xprofile
+  return 0
+}
+
+task brave general "Brave Origin browser (AUR)"
+task_brave() { have_pkg brave-origin-bin || aur_install brave-origin-bin; }
+
+task gaming_limits general "Gaming: raise the open-file limit (nofile 524288)"
+task_gaming_limits() {
+  sudo grep -q "^${USER}[[:space:]]\+hard[[:space:]]\+nofile[[:space:]]\+524288$" /etc/security/limits.conf \
+    || echo "$USER hard nofile 524288" | sudo tee -a /etc/security/limits.conf >/dev/null
+}
+
+task steam_link general "Link Flatpak Steam's games to ~/Games/Steam/common"
+task_steam_link() {
+  mkdir -p ~/Games/Steam
+  [[ -L ~/Games/Steam/common ]] || ln -sfn ~/.var/app/com.valvesoftware.Steam/.steam/steam/steamapps/common ~/Games/Steam
+}
+
+task serial_groups general "Serial ports: add you to dialout and uucp"
+task_serial_groups() {
+  local grp
+  for grp in dialout uucp; do getent group "$grp" >/dev/null || sudo groupadd "$grp"; done
+  add_groups dialout uucp
+}
+
+# =============================================================================
+# Late desktop steps (after the general tasks: Brave is installed, then the old
+# desktops are removed, then default apps are set)
+# =============================================================================
+task plasma_kwin plasma "KWin: center new windows (drops old tiling layouts once)"
+task_plasma_kwin() {
+  # Once only: skipped when placement is already Centered, so tiling layouts you
+  # set up afterwards are kept
+  [[ $(kreadconfig6 --file kwinrc --group Windows --key Placement 2>/dev/null) == Centered ]] && return 0
+  kwriteconfig6 --file kwinrc --group Windows --key Placement Centered || return 1
+  if [[ -f ~/.config/kwinrc ]]; then
+    awk '/^\[Tiling/ { skip=1; next } /^\[/ { skip=0 } !skip { print }' ~/.config/kwinrc > ~/.config/kwinrc.tmp \
+      && mv ~/.config/kwinrc.tmp ~/.config/kwinrc
+  fi
+  qdbus6 org.kde.KWin /KWin reconfigure 2>/dev/null
+  return 0
+}
+
+task plasma_previews plasma "Dolphin: no previews on removable drives (kioworker bug)"
+task_plasma_previews() {
+  if command -v kwriteconfig6 &>/dev/null; then
+    kwriteconfig6 --file kdeglobals --group PreviewSettings --key SkipRemovableDevices true
+    kwriteconfig6 --file kdeglobals --group PreviewSettings --key Tooltips false
+  else
+    mkdir -p ~/.config
+    touch ~/.config/kdeglobals
+    sed -i '/\[PreviewSettings\]/,/^\[/ { /SkipRemovableDevices=/d; /Tooltips=/d; }' ~/.config/kdeglobals
+    grep -q "\[PreviewSettings\]" ~/.config/kdeglobals || echo -e "\n[PreviewSettings]" >> ~/.config/kdeglobals
+    sed -i '/\[PreviewSettings\]/a SkipRemovableDevices=true\nTooltips=false' ~/.config/kdeglobals
+  fi
+  return 0
+}
+
+task plasma_dolphin plasma "Dolphin: 'Delete' and 'Shred (secure delete)' menu items"
+task_plasma_dolphin() {
+  # "Delete" (skip trash) in the right-click menu
+  kwriteconfig6 --file kdeglobals --group KDE --key ShowDeleteCommand true
+  # Note: shred can't reliably destroy data on SSDs or copy-on-write filesystems (btrfs/ZFS).
+  pkg_install kdialog
+  put_file ~/.local/share/kio/servicemenus/shred-secure.desktop 755 << 'EOF'
+[Desktop Entry]
+Type=Service
+MimeType=all/allfiles;
+Actions=shred
+
+[Desktop Action shred]
+Name=Shred (secure delete)
+Icon=edit-delete-shred
+Exec=sh -c 'kdialog --warningcontinuecancel "Shred $# file(s)? This cannot be undone." && shred -u -z -n 3 "$@"' _ %F
+EOF
+  return 0
+}
+
+task plasma_lockscreen_pam plasma "Lock screen: stop false 'Failed login' lockouts after resume"
+task_plasma_lockscreen_pam() {
+  # kscreenlocker cancels PAM on suspend/resume and pam_faillock treats that
+  # as real failed logins (instant "Failed login", multi-minute lockouts).
+  # Override only the lock-screen stack; SDDM/console/sudo keep faillock.
+  put_file --sudo /etc/pam.d/kde << 'EOF'
+#%PAM-1.0
+auth required pam_shells.so
+auth requisite pam_nologin.so
+auth required pam_unix.so try_first_pass nullok
+auth optional pam_permit.so
+auth required pam_env.so
+account include system-local-login
+password include system-local-login
+session include system-local-login
+EOF
+  return 0
+}
+
+task plasma_defaults plasma "Default apps: Dolphin, Gwenview, Okular, Ark, Kate"
+task_plasma_defaults() {
+  # mime_default only replaces defaults with no working app
+  mime_default org.kde.dolphin.desktop inode/directory inode/mount-point
+  mime_default org.kde.gwenview.desktop image/jpeg image/jpg image/pjpeg image/png image/gif image/bmp \
+    image/x-bmp image/webp image/tiff image/svg+xml image/svg+xml-compressed image/avif image/heic \
+    image/heif image/x-icon image/vnd.microsoft.icon image/jxl image/x-portable-pixmap \
+    image/x-portable-graymap image/x-portable-bitmap
+  mime_default org.kde.okular.desktop application/pdf application/postscript image/vnd.djvu \
+    application/x-cbz application/x-cbr application/epub+zip
+  mime_default org.kde.ark.desktop application/zip application/x-zip-compressed application/x-tar \
+    application/x-compressed-tar application/x-bzip-compressed-tar application/x-xz-compressed-tar \
+    application/zstd application/x-zstd-compressed-tar application/x-7z-compressed application/vnd.rar
+  mime_default org.kde.kate.desktop text/plain application/x-zerosize text/markdown text/x-log text/xml \
+    text/x-csrc text/x-chdr text/x-python text/x-shellscript application/x-shellscript application/json \
+    text/css application/x-yaml application/toml
+}
+
+# Set the default browser from xdg-settings, else Brave Origin if installed.
+# Prints the browser's .desktop name (empty when there's none).
+default_browser() {
+  local browser d
+  browser=$(xdg-settings get default-web-browser 2>/dev/null)
+  if [[ -z $browser ]]; then
+    for d in /usr/share/applications /var/lib/flatpak/exports/share/applications; do
+      [[ -f $d/brave-origin.desktop ]] && { browser=brave-origin.desktop; break; }
+    done
+    [[ -n $browser ]] && xdg-settings set default-web-browser "$browser" >&2
+  fi
+  echo "$browser"
+}
+
+task cosmic_dock cosmic "Dock: pin your default browser in place of Firefox"
+task_cosmic_dock() {
+  # A dock that no longer pins Firefox is left alone
+  local browser fav
+  browser=$(default_browser)
+  browser=${browser%.desktop}
+  [[ -n $browser && $browser != firefox ]] || return 0
+  fav=~/.config/cosmic/com.system76.CosmicAppList/v1/favorites
+  mkdir -p "$(dirname "$fav")"
+  [[ -f $fav ]] || cp /usr/share/cosmic/com.system76.CosmicAppList/v1/favorites "$fav" 2>/dev/null || return 0
+  sed -i "s/\"firefox\"/\"$browser\"/" "$fav"
+}
+
+task gnome_dash gnome "Dash: pin your browser in place of Epiphany, drop Software"
+task_gnome_dash() {
+  # A dash that pins neither is left alone
+  local browser fav new
+  browser=$(default_browser)
+  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} && -n $browser ]] || return 0
+  fav=$(gsettings get org.gnome.shell favorite-apps 2>/dev/null)
+  new=$(sed -e "s/'org\.gnome\.Epiphany\.desktop'/'$browser'/" \
+            -e "s/, *'org\.gnome\.Software\.desktop'//; s/'org\.gnome\.Software\.desktop', *//" <<<"$fav")
+  [[ -n $fav && $new != "$fav" ]] && gsettings set org.gnome.shell favorite-apps "$new"
+  return 0
+}
+
+task cosmic_remove_others cosmic "Remove KDE Plasma and GNOME"
+task_cosmic_remove_others() {
+  # Only from outside a Plasma or GNOME session
+  if in_desktop KDE || in_desktop GNOME; then
+    note "Still in ${XDG_CURRENT_DESKTOP}: skipped removing KDE and GNOME. Reboot, log into COSMIC, and run the toolbox again."
+    return 0
+  fi
+  local rc=0 portals=~/.config/xdg-desktop-portal/portals.conf
+  remove_kde pre-cosmic || rc=1
+  # GNOME. Kept: what COSMIC uses (gnome-keyring, seahorse, evince, file-roller,
+  # gnome-boxes) and gvfs, which COSMIC Files mounts phones and network shares
+  # through. Marked explicit so -s doesn't take them as GNOME's dependencies.
+  mark_explicit gnome-keyring seahorse evince file-roller gnome-boxes $(pacman -Qq | grep '^gvfs')
+  [[ -f $portals.cosmic && ! -f $portals ]] && mv "$portals.cosmic" "$portals"
+  remove_gnome gnome-keyring seahorse evince file-roller gnome-boxes 'gvfs.*' || rc=1
+  (( rc )) && note "KDE or GNOME packages could not be removed (see the pacman errors in the log); their config was left alone. Fix that and run the toolbox again."
+  return $rc
+}
+
+task gnome_remove_others gnome "Remove KDE Plasma and COSMIC (keeps Haul and SnapPea)"
+task_gnome_remove_others() {
+  # Only from outside both (log into GNOME first)
+  if in_desktop KDE || in_desktop COSMIC; then
+    note "Still in ${XDG_CURRENT_DESKTOP}: skipped removing KDE and COSMIC. Reboot, pick GNOME (F3) at the login screen, and run the toolbox again."
+    return 0
+  fi
+  local rc=0
+  remove_kde pre-gnome || rc=1
+
+  # COSMIC. Haul and SnapPea are kept (built from source, not COSMIC packages).
+  if ! remove_set $( { pacman -Sgq cosmic 2>/dev/null; printf '%s\n' cosmic-session cosmic-greeter \
+        cosmic-icon-theme cosmic-applet-network-plus xdg-desktop-portal-cosmic pop-launcher; } | sort -u ); then
+    echo "warning: COSMIC package removal failed; check pacman output above" >&2
+    rc=1
+  elif [[ -n $REMOVED ]]; then
+    drop_orphans
+    # Leftover COSMIC config, state and cache (~/.config.pre-gnome still has
+    # the config), the greeter's dinit service and the session log hook
+    rm -rf ~/.config/cosmic ~/.config/cosmic-initial-setup-done ~/.config/cosmic-mimeapps.list \
+      ~/.local/state/cosmic ~/.local/state/cosmic-comp ~/.local/state/cosmic-session.log* \
+      ~/.local/share/pop-launcher ~/.cache/cosmic-settings ~/.cache/cosmic-store ~/.cache/pop-launcher \
+      ~/.config/xdg-desktop-portal/cosmic-portals.conf ~/.config/xdg-desktop-portal/portals.conf.cosmic
+    sudo rm -f /etc/dinit.d/cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon \
+      /etc/profile.d/cosmic-session-log.sh
+    # Network+'s nm-connection-editor shim: nothing left to hand connections to
+    grep -qs cosmic-connection-editor /usr/local/bin/nm-connection-editor \
+      && sudo rm -f /usr/local/bin/nm-connection-editor
+  fi
+  (( rc )) && note "KDE or COSMIC packages could not be removed (see the pacman errors in the log); their config was left alone. Fix that and run the toolbox again."
+  return $rc
+}
+
+# Default apps every GTK desktop here shares (LibreOffice, Brave, File Roller, VLC)
+common_defaults() {
+  mime_default libreoffice-writer.desktop application/msword application/rtf text/rtf \
+    application/vnd.openxmlformats-officedocument.wordprocessingml.document \
+    application/vnd.openxmlformats-officedocument.wordprocessingml.template \
+    application/vnd.ms-word.document.macroenabled.12 application/vnd.ms-word.template.macroenabled.12 \
+    application/vnd.oasis.opendocument.text application/vnd.oasis.opendocument.text-template \
+    application/vnd.oasis.opendocument.text-flat-xml application/vnd.wordperfect application/x-doc
+  mime_default libreoffice-calc.desktop application/vnd.ms-excel \
+    application/vnd.openxmlformats-officedocument.spreadsheetml.sheet \
+    application/vnd.openxmlformats-officedocument.spreadsheetml.template \
+    application/vnd.ms-excel.sheet.macroenabled.12 application/vnd.ms-excel.sheet.binary.macroenabled.12 \
+    application/vnd.oasis.opendocument.spreadsheet application/vnd.oasis.opendocument.spreadsheet-template \
+    application/vnd.oasis.opendocument.spreadsheet-flat-xml text/csv text/tab-separated-values
+  mime_default libreoffice-impress.desktop application/vnd.ms-powerpoint \
+    application/vnd.openxmlformats-officedocument.presentationml.presentation \
+    application/vnd.openxmlformats-officedocument.presentationml.slideshow \
+    application/vnd.openxmlformats-officedocument.presentationml.template \
+    application/vnd.ms-powerpoint.presentation.macroenabled.12 \
+    application/vnd.oasis.opendocument.presentation application/vnd.oasis.opendocument.presentation-template
+  mime_default libreoffice-draw.desktop application/vnd.oasis.opendocument.graphics \
+    application/vnd.visio application/vnd.ms-visio.drawing.main+xml
+  mime_default libreoffice-math.desktop application/vnd.oasis.opendocument.formula
+  mime_default brave-origin.desktop text/html application/xhtml+xml x-scheme-handler/http \
+    x-scheme-handler/https x-scheme-handler/about x-scheme-handler/unknown
+  mime_default org.gnome.FileRoller.desktop application/zip application/x-zip-compressed \
+    application/x-7z-compressed application/x-rar application/vnd.rar application/x-rar-compressed \
+    application/x-tar application/x-compressed-tar application/x-bzip-compressed-tar \
+    application/x-xz-compressed-tar application/x-zstd-compressed-tar application/gzip \
+    application/x-gzip application/x-bzip2 application/x-xz application/zstd
+  mime_default vlc.desktop video/mp4 video/x-matroska video/webm video/quicktime video/x-msvideo \
+    video/avi video/x-avi video/mpeg video/x-mpeg video/x-mpeg2 video/ogg video/3gpp video/3gpp2 \
+    video/x-flv video/flv video/x-m4v video/x-ms-wmv video/x-ms-asf video/mp2t video/dv \
+    application/x-matroska audio/mpeg audio/x-mp3 audio/mp4 audio/x-m4a audio/aac audio/flac \
+    audio/x-flac audio/ogg audio/x-vorbis+ogg audio/opus audio/webm audio/x-wav audio/x-ms-wma \
+    audio/mpegurl audio/x-mpegurl audio/x-scpls
+}
+
+IMAGE_TYPES="image/jpeg image/jpg image/pjpeg image/png image/gif image/bmp image/x-bmp image/webp
+  image/tiff image/svg+xml image/svg+xml-compressed image/avif image/heic image/heif image/x-icon
+  image/vnd.microsoft.icon image/jxl image/x-portable-pixmap image/x-portable-graymap image/x-portable-bitmap"
+PDF_TYPES="application/pdf application/x-bzpdf application/x-gzpdf application/postscript image/vnd.djvu
+  application/x-cbz application/x-cbr application/epub+zip"
+TEXT_TYPES="text/plain text/markdown text/x-log text/xml application/xml application/json application/x-yaml
+  application/toml text/x-python application/x-shellscript text/x-shellscript text/x-csrc text/x-chdr
+  text/x-c++src text/rust text/css text/javascript application/javascript application/x-zerosize"
+
+task cosmic_defaults cosmic "Default apps: COSMIC Files/Viewer/Edit, Evince, LibreOffice, VLC"
+task_cosmic_defaults() {
+  # Runs after the KDE/GNOME removal so defaults left pointing at removed apps
+  # get replaced in the same run. Anything you picked yourself is kept.
+  mime_default com.system76.CosmicViewer.desktop $IMAGE_TYPES
+  mime_default org.gnome.Evince.desktop $PDF_TYPES
+  mime_default com.system76.CosmicEdit.desktop $TEXT_TYPES
+  mime_default com.system76.CosmicFiles.desktop inode/directory inode/mount-point
+  common_defaults
+}
+
+task gnome_defaults gnome "Default apps: Files, Loupe, Papers, Text Editor, LibreOffice, VLC"
+task_gnome_defaults() {
+  mime_default org.gnome.Loupe.desktop $IMAGE_TYPES
+  mime_default org.gnome.Papers.desktop $PDF_TYPES
+  mime_default org.gnome.TextEditor.desktop $TEXT_TYPES
+  mime_default org.gnome.Nautilus.desktop inode/directory inode/mount-point
+  common_defaults
+}
+
+# =============================================================================
+# Selection
+# =============================================================================
+declare -gA SELECTED=()
+DESKTOP=
+DRY_RUN=0
+ASSUME_YES=0
+LIST_ONLY=0
+ONLY=
+SKIP=
+NO_GENERAL=0
+FORCE=0
+
+# Task ids in SECTION, in run order
+section_tasks() {
+  local id
+  for id in "${TASK_IDS[@]}"; do [[ ${TASK_SECTION[$id]} == "$1" ]] && echo "$id"; done
+  return 0
+}
+
+is_task() { [[ -n ${TASK_SECTION[$1]+x} ]]; }
+
+# Select SECTION's tasks that are on by default
+select_defaults() {
+  local id
+  for id in $(section_tasks "$1"); do
+    [[ ${TASK_DEFAULT[$id]} == on ]] && SELECTED[$id]=1
+  done
+  return 0
+}
+
+# Deselect every task in SECTION
+clear_section() {
+  local id
+  for id in $(section_tasks "$1"); do unset "SELECTED[$id]"; done
+  return 0
+}
+
+# Selected task ids, in run order
+selected_tasks() {
+  local id
+  for id in "${TASK_IDS[@]}"; do [[ -n ${SELECTED[$id]:-} ]] && echo "$id"; done
+  return 0
+}
+
+count_selected() {
+  local id n=0
+  for id in $(section_tasks "$1"); do [[ -n ${SELECTED[$id]:-} ]] && ((n++)); done
+  echo "$n"
+}
+
+# The desktop you're logged into (cosmic, plasma, gnome), or nothing
+current_desktop() {
+  local d
+  for d in "${DESKTOPS[@]}"; do in_desktop "${DESKTOP_XDG[$d]}" && { echo "$d"; return 0; }; done
+  return 0
+}
+
+# Build SELECTED from the command line (no menus)
+select_from_args() {
+  local id
+  if [[ -n $ONLY ]]; then
+    for id in ${ONLY//,/ }; do
+      is_task "$id" || { echo "error: unknown task '$id' (see --list)" >&2; return 1; }
+      SELECTED[$id]=1
+    done
+  else
+    (( NO_GENERAL )) || select_defaults general
+    [[ -n $DESKTOP ]] && select_defaults "$DESKTOP"
+  fi
+  for id in ${SKIP//,/ }; do
+    is_task "$id" || { echo "error: unknown task '$id' (see --list)" >&2; return 1; }
+    unset "SELECTED[$id]"
+  done
+  return 0
+}
+
+# Refuse a selection that mixes two desktops' tasks
+check_selection() {
+  local d found=()
+  for d in "${DESKTOPS[@]}"; do (( $(count_selected "$d") )) && found+=("$d"); done
+  if (( ${#found[@]} > 1 )); then
+    echo "error: the selection mixes desktops (${found[*]}); pick one desktop to migrate to" >&2
+    return 1
+  fi
+  (( ${#SELECTED[@]} )) || { echo "Nothing selected."; return 1; }
+  return 0
+}
+
+# =============================================================================
+# Terminal UI (whiptail, or dialog)
+# =============================================================================
+UI=
+BACKTITLE="$TOOLBOX_NAME $TOOLBOX_VERSION  --  Artix + dinit setup"
+# Classic blue-screen look for whiptail
+export NEWT_COLORS='
+root=white,blue
+border=black,lightgray
+window=black,lightgray
+shadow=black,black
+title=blue,lightgray
+button=white,blue
+actbutton=yellow,blue
+compactbutton=black,lightgray
+checkbox=black,lightgray
+actcheckbox=yellow,blue
+entry=black,lightgray
+label=black,lightgray
+listbox=black,lightgray
+actlistbox=yellow,blue
+sellistbox=black,lightgray
+actsellistbox=yellow,blue
+textbox=black,lightgray
+acttextbox=yellow,blue
+helpline=white,blue
+roottext=white,blue
+'
+
+ui_detect() {
+  if command -v whiptail &>/dev/null; then UI=whiptail
+  elif command -v dialog &>/dev/null; then UI=dialog
+  else
+    echo "The menus need whiptail (package libnewt). Installing it..."
+    sudo pacman -S --needed --noconfirm libnewt && UI=whiptail
+  fi
+  [[ -n $UI ]]
+}
+
+# Screen-filling box sizes
+ui_size() {
+  local lines cols
+  lines=$(tput lines 2>/dev/null || echo 24)
+  cols=$(tput cols 2>/dev/null || echo 80)
+  UI_H=$(( lines - 4 )); (( UI_H < 15 )) && UI_H=15
+  UI_W=$(( cols - 6 )); (( UI_W > 96 )) && UI_W=96; (( UI_W < 60 )) && UI_W=60
+  UI_L=$(( UI_H - 9 )); (( UI_L < 4 )) && UI_L=4
+  return 0
+}
+
+# ui TITLE WIDGET-ARGS... : runs the widget; its answer goes to stdout
+ui() {
+  local title=$1
+  shift
+  "$UI" --backtitle "$BACKTITLE" --title " $title " "$@" 3>&1 1>&2 2>&3
+}
+
+# Normalise checklist output (whiptail quotes each tag, dialog doesn't)
+ui_tags() { local out=${1//\"/}; printf '%s\n' $out; }
+
+# Checklist of SECTION's tasks; updates SELECTED. Returns 1 on Cancel.
+ui_pick_section() {
+  local section=$1 title=$2 text=$3 id out items=()
+  for id in $(section_tasks "$section"); do
+    items+=("$id" "${TASK_LABEL[$id]}" "$([[ -n ${SELECTED[$id]:-} ]] && echo ON || echo OFF)")
+  done
+  ui_size
+  out=$(ui "$title" --separate-output --checklist "$text" "$UI_H" "$UI_W" "$UI_L" "${items[@]}") || return 1
+  clear_section "$section"
+  for id in $(ui_tags "$out"); do SELECTED[$id]=1; done
+  return 0
+}
+
+ui_desktop() {
+  local cur d out items=()
+  cur=$(current_desktop)
+  for d in "${DESKTOPS[@]}"; do
+    items+=("$d" "${DESKTOP_NAME[$d]}$([[ $d == "$cur" ]] && echo "  (you're logged into it)")" \
+      "$([[ $d == "${DESKTOP:-}" ]] && echo ON || echo OFF)")
+  done
+  items+=(none "No desktop change" "$([[ -z $DESKTOP ]] && echo ON || echo OFF)")
+  ui_size
+  out=$(ui "Desktop migration" --radiolist \
+"Which desktop should this machine end up on? It is installed, gets its login
+screen, and the other desktops are removed (that part waits until you're
+logged into the new one: reboot and run the toolbox again).
+Space selects, Enter confirms." "$UI_H" "$UI_W" "$UI_L" "${items[@]}") || return 0
+  out=${out//\"/}
+  for d in "${DESKTOPS[@]}"; do clear_section "$d"; done
+  if [[ $out == none || -z $out ]]; then
+    DESKTOP=
+    return 0
+  fi
+  DESKTOP=$out
+  select_defaults "$DESKTOP"
+  ui_pick_section "$DESKTOP" "${DESKTOP_NAME[$DESKTOP]} tweaks" \
+"Everything the ${DESKTOP_NAME[$DESKTOP]} migration does. Untick what you don't want.
+Space toggles, Enter confirms." || { clear_section "$DESKTOP"; DESKTOP=; }
+  return 0
+}
+
+ui_general() {
+  ui_pick_section general "General setup" \
+"Apps, services and tweaks for any desktop. Untick what you don't want.
+Space toggles, Enter confirms."
+  return 0
+}
+
+# Show the selection; returns 0 to apply
+ui_review() {
+  local id n=0 text
+  text="These tasks run in this order:\n\n"
+  for id in $(selected_tasks); do
+    ((n++))
+    text+=$(printf '%3d. %s' "$n" "${TASK_LABEL[$id]}")"\n"
+  done
+  if (( n == 0 )); then
+    ui "Nothing to do" --msgbox "Nothing is selected yet." 8 50
+    return 1
+  fi
+  text+="\nApply now? You'll be asked for your sudo password."
+  ui_size
+  ui "Review and apply" --scrolltext --yes-button Apply --no-button Back \
+    --yesno "$(printf '%b' "$text")" "$UI_H" "$UI_W"
+}
+
+ui_main() {
+  local choice dname
+  ui_detect || { echo "error: no whiptail or dialog; use --yes with --desktop/--only" >&2; return 1; }
+  select_defaults general
+  while :; do
+    dname=${DESKTOP:+${DESKTOP_NAME[$DESKTOP]} ($(count_selected "$DESKTOP") tasks)}
+    ui_size
+    choice=$(ui "Main menu" --menu \
+"Set up this Artix + dinit machine. Pick a section, then Review and apply.
+Nothing changes until you apply." "$UI_H" "$UI_W" "$UI_L" \
+      desktop "Desktop migration    [${dname:-no change}]" \
+      general "General setup        [$(count_selected general) of $(section_tasks general | wc -l) selected]" \
+      apply   "Review and apply" \
+      about   "About" \
+      quit    "Quit without changes") || return 1
+    case $choice in
+      desktop) ui_desktop ;;
+      general) ui_general ;;
+      apply)   ui_review && { clear; return 0; } ;;
+      about)   ui "About" --msgbox \
+"$TOOLBOX_NAME $TOOLBOX_VERSION
+
+Moves an Artix Linux (dinit) install between COSMIC, KDE Plasma and GNOME, and
+sets up apps, services and fixes. Every task is safe to run again: what's
+already done is left alone.
+
+A full log of each run is kept in ~/.local/state/artix-toolbox/.
+
+Unofficial: not affiliated with the Artix Linux project. Use at your own risk." 17 "$UI_W" ;;
+      quit|*)  return 1 ;;
+    esac
+  done
+}
+
+# =============================================================================
+# Running
+# =============================================================================
+declare -gA RESULT=()
+LOG_FILE=
+NOTES_FILE=
+
+c_bold=$'\e[1m' c_blue=$'\e[1;44;37m' c_green=$'\e[32m' c_red=$'\e[31m' c_yellow=$'\e[33m' c_off=$'\e[0m'
+[[ -t 1 ]] || { c_bold= c_blue= c_green= c_red= c_yellow= c_off=; }
+
+banner() { printf '\n%s %-76s %s\n' "$c_blue" "$*" "$c_off"; }
+
+# Keep sudo's timestamp fresh for long runs
+sudo_keepalive() {
+  sudo -v || return 1
+  ( while kill -0 "$$" 2>/dev/null; do sleep 50; sudo -n true 2>/dev/null; done ) &
+  SUDO_KEEPALIVE_PID=$!
+}
+
+run_tasks() {
+  local ids=() id n=0 rc total
+  mapfile -t ids < <(selected_tasks)
+  total=${#ids[@]}
+  for id in "${ids[@]}"; do
+    ((n++))
+    banner "[$n/$total] ${TASK_LABEL[$id]}"
+    if (( DRY_RUN )); then
+      echo "(dry run: task_$id not run)"
+      RESULT[$id]=dry
+      continue
+    fi
+    ( cd ~ && "task_$id" )
+    rc=$?
+    case $rc in
+      0) RESULT[$id]=ok;     echo "${c_green}done${c_off}" ;;
+      2) RESULT[$id]=fatal;  echo "${c_red}failed: stopping here so nothing builds on a half-done step${c_off}"; break ;;
+      *) RESULT[$id]=failed; echo "${c_yellow}finished with errors (exit $rc); carrying on${c_off}" ;;
+    esac
+  done
+}
+
+# Summary text of the run
+summary() {
+  local id ok=0 failed=0 skipped=0 lines=
+  for id in $(selected_tasks); do
+    case ${RESULT[$id]:-skipped} in
+      ok|dry) ((ok++)); lines+="  [ OK ] ${TASK_LABEL[$id]}"$'\n' ;;
+      failed|fatal) ((failed++)); lines+="  [FAIL] ${TASK_LABEL[$id]}"$'\n' ;;
+      *) ((skipped++)); lines+="  [SKIP] ${TASK_LABEL[$id]}"$'\n' ;;
+    esac
+  done
+  printf '%s\n' "$ok done, $failed failed, $skipped not run."
+  printf '%s\n' "$lines"
+  [[ -s $NOTES_FILE ]] && { echo "Notes:"; cat "$NOTES_FILE"; }
+  echo "If the kernel was updated, reboot. Otherwise log out and back in to pick up new group memberships."
+  [[ -n $LOG_FILE ]] && echo "Full log: $LOG_FILE"
+  (( failed == 0 ))
+}
+
+usage() {
+  cat <<EOF
+$TOOLBOX_NAME $TOOLBOX_VERSION
+
+Usage: ${0##*/} [options]
+
+With no options, opens the menus.
+
+  --desktop NAME   migrate to NAME: cosmic, plasma or gnome (its tasks, all on)
+  --only IDS       run just these tasks (comma-separated ids, see --list)
+  --skip IDS       leave these tasks out
+  --no-general     leave out the general tasks
+  -y, --yes        no menus: run the selection straight away
+  -n, --dry-run    show what would run, change nothing
+  -l, --list       list every task id and what it does
+  --force          run on a system that isn't Artix
+  -h, --help       this help
+  -V, --version    version
+
+Examples:
+  ${0##*/} --desktop gnome --yes
+  ${0##*/} --only quickemu,kvm,numlock --yes
+  ${0##*/} --desktop cosmic --skip cosmic_greeter_fix,ollama --dry-run
+EOF
+}
+
+list_tasks() {
+  local section id
+  for section in general "${DESKTOPS[@]}"; do
+    printf '%s\n' "${c_bold}[${section}]${c_off}"
+    for id in $(section_tasks "$section"); do
+      printf '  %-24s %s\n' "$id" "${TASK_LABEL[$id]}"
+    done
+  done
+}
+
+parse_args() {
+  while (( $# )); do
+    case $1 in
+      --desktop) DESKTOP=${2:-}; shift ;;
+      --desktop=*) DESKTOP=${1#*=} ;;
+      --only) ONLY=${2:-}; shift ;;
+      --only=*) ONLY=${1#*=} ;;
+      --skip) SKIP=${2:-}; shift ;;
+      --skip=*) SKIP=${1#*=} ;;
+      --no-general) NO_GENERAL=1 ;;
+      -y|--yes) ASSUME_YES=1 ;;
+      -n|--dry-run) DRY_RUN=1 ;;
+      -l|--list) LIST_ONLY=1 ;;
+      --force) FORCE=1 ;;
+      -h|--help) usage; exit 0 ;;
+      -V|--version) echo "$TOOLBOX_NAME $TOOLBOX_VERSION"; exit 0 ;;
+      *) echo "error: unknown option '$1'" >&2; usage >&2; return 1 ;;
+    esac
+    shift
+  done
+  DESKTOP=${DESKTOP,,}
+  [[ $DESKTOP == kde ]] && DESKTOP=plasma
+  if [[ -n $DESKTOP && -z ${DESKTOP_NAME[$DESKTOP]+x} ]]; then
+    echo "error: --desktop must be cosmic, plasma or gnome" >&2
+    return 1
+  fi
+  return 0
+}
+
+# This sets up your user (config, AUR, Flatpaks, builds) and calls sudo where
+# it needs root. Run as root, it would configure /root, and makepkg/paru refuse
+# to build.
+refuse_root() {
+  (( EUID == 0 )) || return 0
+  if [[ -n ${SUDO_USER:-} ]]; then
+    echo "error: don't run this with sudo. Run it as $SUDO_USER:" >&2
+    echo "  $0" >&2
+  else
+    echo "error: don't run this as root. Log in as your normal user and run it again." >&2
+  fi
+  echo "It asks for your sudo password when it needs it." >&2
+  return 1
+}
+
+check_system() {
+  (( FORCE )) && return 0
+  if ! grep -qsx 'ID=artix' /etc/os-release; then
+    echo "error: this is meant for Artix Linux (use --force to run anyway)" >&2
+    return 1
+  fi
+  return 0
+}
+
+main() {
+  parse_args "$@" || return 1
+  USER=${USER:-$(id -un)}
+  if (( LIST_ONLY )); then list_tasks; return 0; fi
+  refuse_root || return 1
+  check_system || return 1
+
+  if (( ASSUME_YES || DRY_RUN )) || [[ -n $ONLY ]] || [[ ! -t 0 || ! -t 1 ]]; then
+    select_from_args || return 1
+  else
+    [[ -n $DESKTOP ]] && select_defaults "$DESKTOP"
+    ui_main || { clear; echo "Nothing changed."; return 0; }
+  fi
+  check_selection || return 1
+
+  local state=${XDG_STATE_HOME:-$HOME/.local/state}/artix-toolbox rc
+  NOTES_FILE=$(mktemp)
+  if (( ! DRY_RUN )); then
+    mkdir -p "$state"
+    LOG_FILE=$state/$(date +%Y%m%d-%H%M%S).log
+    sudo_keepalive || { echo "error: sudo is needed" >&2; return 1; }
+    exec 5>&1 6>&2
+    exec > >(tee -a "$LOG_FILE") 2>&1
+  fi
+
+  run_tasks
+  banner "Summary"
+  summary > "$NOTES_FILE.summary"
+  rc=$?
+  cat "$NOTES_FILE.summary"
+
+  if (( ! DRY_RUN )); then
+    exec 1>&5 2>&6 5>&- 6>&-
+    [[ -n ${SUDO_KEEPALIVE_PID:-} ]] && kill "$SUDO_KEEPALIVE_PID" 2>/dev/null
+    if [[ -n $UI && -t 1 ]]; then
+      ui_size
+      ui "Finished" --scrolltext --msgbox "$(cat "$NOTES_FILE.summary")" "$UI_H" "$UI_W"
+      clear
+      cat "$NOTES_FILE.summary"
+    fi
+  fi
+  rm -f "$NOTES_FILE" "$NOTES_FILE.summary"
+  return $rc
+}
+
+# Run main unless sourced (the tests source this file to call its functions)
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+  exit $?
+fi
