@@ -133,6 +133,174 @@ pacman -Q greetd-dinit &>/dev/null && sudo pacman -Rdd --noconfirm greetd-dinit
 pkg_install sddm sddm-dinit
 [[ -e /etc/dinit.d/boot.d/sddm ]] || sudo dinitctl enable sddm
 
+# --- Plasma itself -------------------------------------------------------------
+# The Plasma ISO ships these, but the COSMIC script removes all of KDE, so put
+# back the desktop, its everyday apps and the pieces that tie GTK apps, Wi-Fi,
+# the wallet and the screen setup into Plasma.
+pkg_install plasma dolphin konsole kate ark okular gwenview kcalc filelight spectacle \
+  kwalletmanager kwallet-pam kde-gtk-config breeze-gtk sddm-kcm plasma-nm print-manager \
+  xdg-desktop-portal-kde xdg-desktop-portal-gtk ffmpegthumbs kdegraphics-thumbnailers \
+  artix-sddm-theme artix-plasma-splash
+
+# --- Remove every trace of COSMIC ----------------------------------------------
+# Undoes what ArtixCosmicDinitScripts.sh set up. Each step only acts on what's
+# there, so this is a no-op on a machine that never had COSMIC.
+in_cosmic=0
+[[ "${XDG_CURRENT_DESKTOP:-}" == *COSMIC* ]] && in_cosmic=1
+
+# Login screen leftovers (greetd's own service went with the SDDM swap above)
+sudo rm -f /etc/dinit.d/cosmic-greeter-daemon /var/log/dinit/cosmic-greeter-daemon.log
+sudo rm -f /etc/profile.d/cosmic-session-log.sh /etc/profile.d/dbus-user-bus.sh
+sudo rm -f /usr/local/bin/nm-connection-editor   # Network+ editor shim
+
+# polkit helper link COSMIC's agent needed (only ours: no package owns it)
+if [[ -L /usr/libexec/polkit-agent-helper-1 ]] && ! pacman -Qo /usr/libexec/polkit-agent-helper-1 &>/dev/null; then
+  sudo rm -f /usr/libexec/polkit-agent-helper-1
+fi
+
+# Network+ connection editor copied in by hand before it was packaged
+for f in /usr/bin/cosmic-connection-editor /usr/share/applications/io.github.ilikehamradio.CosmicConnectionEditor.desktop; do
+  [[ -e $f ]] && ! pacman -Qo "$f" &>/dev/null && sudo rm -f "$f"
+done
+
+# pam_gnome_keyring lines the COSMIC script added for greetd's login service.
+# KWallet unlocks through kwallet-pam under SDDM instead.
+for pam in /etc/pam.d/login /etc/pam.d/greetd; do
+  [[ -f $pam ]] || continue
+  if grep -qxE 'auth       optional     pam_gnome_keyring\.so|session    optional     pam_gnome_keyring\.so auto_start|password   optional     pam_gnome_keyring\.so' "$pam"; then
+    sudo sed -i -E '/^(auth       optional     pam_gnome_keyring\.so|session    optional     pam_gnome_keyring\.so auto_start|password   optional     pam_gnome_keyring\.so)$/d' "$pam"
+    echo "removed pam_gnome_keyring from $pam"
+  fi
+  # The script's backup is now redundant
+  [[ -f $pam.bak ]] && sudo cmp -s "$pam" "$pam.bak" && sudo rm -f "$pam.bak"
+done
+
+# Network manager: drop the stale VPN prompt fields COSMIC's applet stored,
+# which make NetworkManager reuse an old MFA challenge and fail the login
+if sudo grep -qsE '^x-(vpn-message|dynamic-challenge)' /etc/NetworkManager/system-connections/*.nmconnection; then
+  sudo sed -i -E '/^x-(vpn-message|dynamic-challenge)/d' /etc/NetworkManager/system-connections/*.nmconnection
+  sudo nmcli connection reload
+fi
+
+# SnapPea (installed with "just install", so no package tracks it)
+if [[ -x /usr/bin/snappea || -f /usr/share/applications/io.github.hojjatabdollahi.snappea.desktop ]]; then
+  sudo rm -f /usr/bin/snappea /usr/bin/snappea-edit \
+    /usr/share/applications/io.github.hojjatabdollahi.snappea{,.edit}.desktop \
+    /usr/share/metainfo/io.github.hojjatabdollahi.snappea.metainfo.xml \
+    /usr/share/icons/hicolor/scalable/apps/io.github.hojjatabdollahi.snappea.svg \
+    /usr/share/xdg-desktop-portal/portals/snappea.portal \
+    /usr/share/dbus-1/services/io.github.hojjatabdollahi.snappea.service
+  if [[ -d ~/.local/src/snappea/snappea/data/icons/scalable/actions ]]; then
+    for f in ~/.local/src/snappea/snappea/data/icons/scalable/actions/*.svg; do
+      sudo rm -f "/usr/share/icons/hicolor/scalable/actions/${f##*/}"
+    done
+  fi
+  sudo gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null
+  sudo update-desktop-database -q /usr/share/applications 2>/dev/null
+  echo "removed SnapPea"
+fi
+rm -rf ~/.local/src/snappea
+rmdir ~/.local/src 2>/dev/null
+
+# Portal config SnapPea wrote. portals.conf was a copy of cosmic-portals.conf;
+# left in place it makes the portal skip KDE's file pickers and screenshots.
+rm -f ~/.config/xdg-desktop-portal/cosmic-portals.conf
+grep -qs 'default=cosmic' ~/.config/xdg-desktop-portal/portals.conf && rm -f ~/.config/xdg-desktop-portal/portals.conf
+rmdir ~/.config/xdg-desktop-portal 2>/dev/null
+
+# COSMIC's Flatpak remote and anything installed from it
+if flatpak remotes --user --columns=name 2>/dev/null | grep -qx cosmic; then
+  cosmic_apps=$(flatpak list --user --app --columns=application,origin 2>/dev/null | awk '$2 == "cosmic" { print $1 }')
+  [[ -n $cosmic_apps ]] && flatpak uninstall --user -y --noninteractive $cosmic_apps
+  flatpak remote-delete --user --force cosmic
+fi
+
+# GTK theme files COSMIC generated. They override Breeze's colors in every GTK
+# app; Plasma's GTK settings module writes its own on the next login.
+for f in ~/.config/gtk-3.0/gtk.css ~/.config/gtk-3.0/gtk-dark.css ~/.config/gtk-4.0/gtk.css ~/.config/gtk-4.0/gtk-dark.css; do
+  [[ "$(head -1 "$f" 2>/dev/null)" == '/* GENERATED BY COSMIC */' ]] && rm -f "$f"
+done
+rm -rf ~/.config/gtk-4.0/cosmic
+
+# File associations pointing at COSMIC apps (KDE defaults are set further down)
+rm -f ~/.config/cosmic-mimeapps.list
+if grep -qs 'com\.system76\.Cosmic' ~/.config/mimeapps.list; then
+  sed -i -E 's/com\.system76\.Cosmic[A-Za-z]*\.desktop;?//g; /^[^=[]+=$/d' ~/.config/mimeapps.list
+fi
+
+# COSMIC config, state, data and cache (panel, dock, theme, session log, launcher)
+rm -rf ~/.config/cosmic ~/.config/cosmic-initial-setup-done \
+  ~/.local/state/cosmic ~/.local/state/cosmic-comp ~/.local/state/cosmic-session.log* \
+  ~/.local/share/cosmic ~/.local/share/pop-launcher ~/.cache/cosmic-*
+
+# Packages: after Plasma is installed above, so -s never takes a library KDE
+# still needs. Skipped while logged into COSMIC: pulling the desktop out from
+# under its own session crashes it halfway through.
+# gnome-keyring goes too: under Plasma, KWallet is the secret store, and two
+# services claiming org.freedesktop.secrets fight over it. Its data in
+# ~/.local/share/keyrings is kept.
+cosmic_removed=0
+if (( in_cosmic )); then
+  echo -e "\n*** Still in COSMIC: skipped removing its packages. Reboot, log into Plasma, and run this script again. ***"
+else
+  cosmic_pkgs=$( { pacman -Qqg cosmic 2>/dev/null; \
+    printf '%s\n' cosmic-session cosmic-greeter greetd greetd-agreety greetd-dinit pop-launcher \
+      xdg-desktop-portal-cosmic cosmic-applet-network-plus gnome-keyring seahorse; } \
+    | sort -u | while read -r p; do pacman -Q "$p" &>/dev/null && echo "$p"; done )
+  if [[ -n $cosmic_pkgs ]]; then
+    if ! sudo pacman -Rns --noconfirm $cosmic_pkgs; then
+      # Something else needs one of them: remove the rest one by one
+      for p in $cosmic_pkgs; do
+        pacman -Q "$p" &>/dev/null || continue
+        sudo pacman -Rns --noconfirm "$p" || echo "warning: kept $p (something else needs it)" >&2
+      done
+    fi
+    # Dependencies only COSMIC used (repeat: removing one can orphan another)
+    for _ in 1 2 3; do
+      orphans=$(pacman -Qdtq) || break
+      sudo pacman -Rns --noconfirm $orphans || break
+    done
+    cosmic_removed=1
+  fi
+  # Config greetd left behind (pacman keeps edited files as .pacsave)
+  pacman -Q greetd &>/dev/null || sudo rm -rf /etc/greetd
+fi
+
+# KDE config the COSMIC script deleted: put back what it backed up in
+# ~/.config.pre-cosmic. Only files that are missing now, so anything Plasma has
+# written since is kept. (Its KDE data in ~/.local/share had no backup, so the
+# wallet starts fresh: name it "kdewallet", use your login password and
+# Blowfish, and kwallet-pam opens it at login.)
+if [[ -d ~/.config.pre-cosmic ]]; then
+  (cd ~/.config.pre-cosmic && for f in arkrc baloofileinformationrc baloofilerc dolphinrc gwenviewrc \
+    kactivitymanagerdrc kactivitymanagerd-statsrc kate kate-externaltoolspluginrc katerc kateschemarc \
+    katevirc kcminputrc kconf_updaterc kded5rc kdedefaults kdeglobals kglobalshortcutsrc kiorc konsolerc \
+    konsolesshconfig konversationrc kservicemenurc ksmserverrc ktimezonedrc ktrashrc kwalletrc \
+    kwinoutputconfig.json kwinrc kwinrulesrc kwriterc okularpartrc okularrc plasma-localerc \
+    plasmanotifyrc plasma-org.kde.plasma.desktop-appletsrc plasmaparc plasmashellrc plasma-welcomerc \
+    plasma-workspace powermanagementprofilesrc spectaclerc Trolltech.conf xdg-desktop-portal-kderc \
+    bluedevilglobalrc emaildefaults KDE plasma-nm powerdevil.notifyrc powerdevilrc session \
+    gtkrc gtkrc-2.0 xsettingsd; do
+      [[ -e $f && ! -e ~/.config/$f ]] && cp -a "$f" ~/.config/ && echo "restored ~/.config/$f"
+    done)
+fi
+
+# KDE apps as defaults for the types COSMIC's apps (now gone) used to open.
+# mime_default only replaces defaults that point at apps no longer installed.
+mime_default org.kde.dolphin.desktop inode/directory inode/mount-point
+mime_default org.kde.gwenview.desktop image/jpeg image/jpg image/pjpeg image/png image/gif image/bmp \
+  image/x-bmp image/webp image/tiff image/svg+xml image/svg+xml-compressed image/avif image/heic \
+  image/heif image/x-icon image/vnd.microsoft.icon image/jxl image/x-portable-pixmap \
+  image/x-portable-graymap image/x-portable-bitmap
+mime_default org.kde.okular.desktop application/pdf application/postscript image/vnd.djvu \
+  application/x-cbz application/x-cbr application/epub+zip
+mime_default org.kde.ark.desktop application/zip application/x-zip-compressed application/x-tar \
+  application/x-compressed-tar application/x-bzip-compressed-tar application/x-xz-compressed-tar \
+  application/zstd application/x-zstd-compressed-tar application/x-7z-compressed application/vnd.rar
+mime_default org.kde.kate.desktop text/x-log text/xml text/x-csrc text/x-chdr text/x-python \
+  text/x-shellscript application/x-shellscript application/json text/css application/x-yaml application/toml
+# -----------------------------------------------------------------------------
+
 # Flatpak Framework
 pkg_install flatpak
 sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
@@ -543,5 +711,11 @@ account include system-local-login
 password include system-local-login
 session include system-local-login
 EOF
+
+if (( in_cosmic )); then
+  echo -e "\n*** COSMIC is still installed. Reboot, pick Plasma at the SDDM login screen, and run this script again to finish removing COSMIC. ***"
+elif (( cosmic_removed )); then
+  echo -e "\nCOSMIC removed. Apps that kept sign-ins in gnome-keyring (browsers, Nextcloud, gh) will ask you to sign in once; KWallet stores them from now on."
+fi
 
 echo -e "\n--- Installation & Configuration Complete ---\nNote: If the kernel was updated during this process, please reboot.\nOtherwise, just log out and back in to refresh your group permissions."
