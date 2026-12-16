@@ -643,6 +643,190 @@ EOF
 ) || echo "warning: cosmic-applets keyboard backlight fix failed; check output above" >&2
 fi
 
+# Login screen ignores Enter (and Backspace) with two or more monitors: the
+# greeter hands keyboard focus to a menu surface instead of the password box,
+# and its fallback key handler only types characters. You had to click the eye
+# icon before Enter worked. pop-os/cosmic-greeter#589.
+# Rebuild the installed version as a pacman package with the fix, the same way
+# Arch/Artix build it (PAM revert, thin LTO, no systemd units). Skipped once our
+# patched build is installed, or when the repo version already has the fix. A
+# repo update replaces it; re-run the script to patch again.
+if ! pacman -Qi cosmic-greeter | grep -q '^Validated By *: None'; then
+(
+  set -e
+  ver=$(pacman -Q cosmic-greeter | awk '{print $2}')   # e.g. 1:1.12.0-1
+  epoch=${ver%%:*} rest=${ver#*:} pkgver=${rest%-*} pkgrel=${rest##*-}
+  tag=epoch-$pkgver
+  build=$(mktemp -d)
+  trap 'rm -rf "$build"' EXIT
+  cat > "$build/cosmic-greeter-enter-fix.patch" <<'EOF'
+diff --git a/src/common.rs b/src/common.rs
+index 0a768cf..a1b92f3 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2,7 +2,7 @@ use cosmic::app::{Core, Task};
+ use cosmic::iced::core::SmolStr;
+ use cosmic::iced::event::wayland::{Event as WaylandEvent, OutputEvent, SessionLockEvent};
+ use cosmic::iced::event::{self};
+-use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers};
++use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
+ use cosmic::iced::platform_specific::shell::commands::blur::blur;
+ use cosmic::iced::runtime::core::window::Id as SurfaceId;
+ use cosmic::iced::runtime::platform_specific::wayland::CornerRadius;
+@@ -265,16 +265,23 @@ impl<M: From<Message> + Send + 'static> Common<M> {
+                 }
+             }
+             Message::Key(modifiers, key, text) => {
+-                // Uncaptured keys with only shift modifiers go to the password box
++                // Uncaptured keys with only shift modifiers go to the password box.
++                // With several outputs, keyboard focus can end up on a surface
++                // without the text input (pop-os/cosmic-greeter#589), so editing
++                // keys are handled here too; Enter is handled by the app, see
++                // `fallback_submit`.
++                let is_backspace = matches!(key, Key::Named(Named::Backspace));
+                 if !modifiers.logo()
+                     && !modifiers.control()
+                     && !modifiers.alt()
+-                    && matches!(key, Key::Character(_))
++                    && (matches!(key, Key::Character(_)) || is_backspace)
+                 {
+-                    if let Some(text) = text
+-                        && let Some((_, _, Some(value))) = &mut self.prompt_opt
+-                    {
+-                        value.push_str(&text);
++                    if let Some((_, _, Some(value))) = &mut self.prompt_opt {
++                        if is_backspace {
++                            value.pop();
++                        } else if let Some(text) = text {
++                            value.push_str(&text);
++                        }
+                     }
+ 
+                     if let Some(surface_id) = self.active_surface_id_opt
+@@ -487,6 +494,24 @@ impl<M: From<Message> + Send + 'static> Common<M> {
+ }
+ 
+ impl<M> Common<M> {
++    /// The password to submit when Enter reaches the app uncaptured: the
++    /// text input didn't have keyboard focus (another output's surface did,
++    /// pop-os/cosmic-greeter#589), so its `on_submit` never ran. `None` for
++    /// any other message, or when there is no text prompt.
++    pub fn fallback_submit(&self, message: &Message) -> Option<String> {
++        match message {
++            Message::Key(modifiers, Key::Named(Named::Enter), _)
++                if !modifiers.logo() && !modifiers.control() && !modifiers.alt() =>
++            {
++                match &self.prompt_opt {
++                    Some((_, _, Some(value))) => Some(value.clone()),
++                    _ => None,
++                }
++            }
++            _ => None,
++        }
++    }
++
+     fn update_battery(&mut self, mut percent: f64, on_battery: bool) {
+         percent = percent.clamp(0.0, 100.0);
+         self.on_battery = on_battery;
+diff --git a/src/greeter.rs b/src/greeter.rs
+index 2ca3ff2..a7b172c 100644
+--- a/src/greeter.rs
++++ b/src/greeter.rs
+@@ -1237,6 +1237,12 @@ impl cosmic::Application for App {
+                     self.send_request(Request::PostAuthMessageResponse { response: None });
+                 }
+ 
++                // Enter the password box didn't get: submit as its on_submit would
++                if !self.authenticating
++                    && let Some(value) = self.common.fallback_submit(&common_message)
++                {
++                    return self.update(Message::Auth(Some(value)));
++                }
+                 return self.common.update(common_message);
+             }
+             Message::OutputEvent(output_event, output) => {
+diff --git a/src/locker.rs b/src/locker.rs
+index 23f538c..14e951d 100644
+--- a/src/locker.rs
++++ b/src/locker.rs
+@@ -746,6 +746,12 @@ impl cosmic::Application for App {
+                     self.authenticating = false;
+                     self.common.prompt_opt = None;
+                 }
++                // Enter the password box didn't get: submit as its on_submit would
++                if !self.authenticating
++                    && let Some(value) = self.common.fallback_submit(&common_message)
++                {
++                    return self.update(Message::Submit(value));
++                }
+                 return self.common.update(common_message);
+             }
+             Message::OutputEvent(output_event, output) => {
+EOF
+  GIT_LFS_SKIP_SMUDGE=1 git clone --quiet --depth 1 --branch "$tag" \
+    https://github.com/pop-os/cosmic-greeter.git "$build/check"
+  if git -C "$build/check" apply -R --check "$build/cosmic-greeter-enter-fix.patch" 2>/dev/null; then
+    echo "cosmic-greeter $tag already has the Enter key fix"
+    exit 0
+  elif ! git -C "$build/check" apply --check "$build/cosmic-greeter-enter-fix.patch" 2>/dev/null; then
+    echo "warning: cosmic-greeter Enter key fix doesn't apply to $tag; skipped (see pop-os/cosmic-greeter#589)" >&2
+    exit 0
+  fi
+  pkg_install base-devel git git-lfs just rustup clang lld
+  # Keep the repo package's runtime deps
+  deps=$(LC_ALL=C pacman -Qi cosmic-greeter | sed -n 's/^Depends On *: //p')
+
+  cat > "$build/PKGBUILD" <<EOF
+pkgname=cosmic-greeter
+pkgver=$pkgver
+pkgrel=$pkgrel
+epoch=$epoch
+pkgdesc='COSMIC greeter for greetd'
+arch=(x86_64)
+url=https://github.com/pop-os/cosmic-greeter
+license=(GPL-3.0-only)
+groups=(cosmic)
+depends=($deps)
+makedepends=(cargo clang git git-lfs just lld)
+backup=(etc/greetd/cosmic-greeter.toml)
+source=(git+https://github.com/pop-os/cosmic-greeter.git#tag=$tag
+        cosmic-greeter-enter-fix.patch)
+b2sums=(SKIP SKIP)
+EOF
+  cat >> "$build/PKGBUILD" <<'EOF'
+
+prepare() {
+  cd cosmic-greeter
+  git lfs install --local
+  git remote add network-origin "${url}"
+  git lfs fetch network-origin
+  git lfs checkout
+  # Same as Arch/Artix: PAM service "login" instead of a custom one
+  git revert -n ef1253aa2393666bb2a0b0132b722f51ec7ebbf3
+  cargo fetch --locked
+  grep -q '^\[profile\.release\]' Cargo.toml || printf '\n[profile.release]\nlto = "thin"\n' >> Cargo.toml
+  patch -Np1 -i ../cosmic-greeter-enter-fix.patch
+}
+
+build() {
+  cd cosmic-greeter
+  RUSTFLAGS+=" -C link-arg=-fuse-ld=lld"
+  just build-release --frozen
+}
+
+package() {
+  cd cosmic-greeter
+  just rootdir="${pkgdir}" install
+  install -Dm 644 cosmic-greeter.toml -t "${pkgdir}"/etc/greetd/
+}
+EOF
+  cd "$build"
+  makepkg -s --noconfirm
+  sudo pacman -U --noconfirm "$build"/cosmic-greeter-[0-9]*.pkg.tar.*
+  echo "cosmic-greeter Enter key fix installed; it takes effect at the next login screen"
+) || echo "warning: cosmic-greeter Enter key fix failed; check output above" >&2
+fi
+
 # Paru AUR Helper Installation
 pkg_install base-devel git
 if ! command -v paru >/dev/null; then
