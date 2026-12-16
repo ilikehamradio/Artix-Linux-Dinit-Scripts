@@ -102,6 +102,40 @@ sudo pacman -Syu --needed --noconfirm tlp power-profiles-daemon power-profiles-d
 # Enable power profile daemon
 sudo dinitctl enable power-profiles-daemon
 
+# Remember screen brightness across reboots
+# dinit has no systemd-backlight equivalent and COSMIC doesn't restore it, so the
+# panel comes up at the firmware default every boot. Save at shutdown, restore at
+# boot, never below 5% so the screen can't come up black.
+sudo install -d /usr/local/lib /var/lib/backlight
+sudo tee /usr/local/lib/backlight-state >/dev/null <<'EOF'
+#!/bin/sh
+# usage: backlight-state save|restore
+dir=/var/lib/backlight
+for dev in /sys/class/backlight/*; do
+  [ -e "$dev/brightness" ] || continue
+  name=${dev##*/}
+  case $1 in
+    save) cat "$dev/brightness" > "$dir/$name" ;;
+    restore)
+      [ -f "$dir/$name" ] || continue
+      max=$(cat "$dev/max_brightness"); val=$(cat "$dir/$name")
+      min=$((max / 20))
+      [ "$val" -lt "$min" ] && val=$min
+      [ "$val" -gt "$max" ] && val=$max
+      echo "$val" > "$dev/brightness" ;;
+  esac
+done
+exit 0
+EOF
+sudo chmod 755 /usr/local/lib/backlight-state
+sudo tee /etc/dinit.d/backlight >/dev/null <<'EOF'
+type         = scripted
+command      = /usr/local/lib/backlight-state restore
+stop-command = /usr/local/lib/backlight-state save
+EOF
+sudo /usr/local/lib/backlight-state save
+[[ -e /etc/dinit.d/boot.d/backlight ]] || sudo dinitctl enable backlight
+
 # UFW Firewall
 sudo pacman -S --needed --noconfirm ufw ufw-dinit
 sudo dinitctl enable ufw
