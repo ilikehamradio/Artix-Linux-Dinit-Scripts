@@ -5,6 +5,21 @@
 # out from under a running session can kill the terminal mid-pacman). Reboot,
 # log into COSMIC, and run this script again to finish. Re-running is safe.
 
+# --- Don't run as root -------------------------------------------------------
+# This script sets up your user (config, AUR, Flatpaks, builds) and calls sudo
+# itself where it needs root. Run as root, it configures /root instead and
+# makepkg/paru refuse to build.
+if (( EUID == 0 )); then
+  if [[ -n $SUDO_USER ]]; then
+    echo "error: don't run this script with sudo. Run it as $SUDO_USER:" >&2
+    echo "  ${0}" >&2
+  else
+    echo "error: don't run this script as root. Log in as your normal user and run it again." >&2
+  fi
+  echo "It asks for your sudo password when it needs it." >&2
+  exit 1
+fi
+
 # --- Additive helpers --------------------------------------------------------
 # Re-running this script on an existing install only does what's missing:
 # packages already installed, services already enabled, files already in place
