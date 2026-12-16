@@ -243,7 +243,7 @@ sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub
 flatpak remote-add --if-not-exists --user cosmic https://apt.pop-os.org/cosmic/cosmic.flatpakrepo
 
 # Install Flatpaks
-flatpak_install com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.codium io.github.seadve.Kooha com.etlegacy.ETLegacy com.brave.Browser com.github.unrud.VideoDownloader it.mijorus.gearlever com.github.tchx84.Flatseal io.dbeaver.DBeaverCommunity com.spotify.Client com.slack.Slack com.nextcloud.desktopclient.nextcloud com.valvesoftware.Steam net.lutris.Lutris org.signal.Signal
+flatpak_install com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.codium io.github.seadve.Kooha com.etlegacy.ETLegacy com.github.unrud.VideoDownloader it.mijorus.gearlever com.github.tchx84.Flatseal io.dbeaver.DBeaverCommunity com.spotify.Client com.slack.Slack com.nextcloud.desktopclient.nextcloud com.valvesoftware.Steam net.lutris.Lutris org.signal.Signal
 
 # Development SDKs and Native Tools
 pkg_install rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 aspnet-targeting-pack jdk-openjdk libreoffice-fresh system-config-printer traceroute gparted ntfs-3g unzip sshpass vlc vlc-plugins-extra evince file-roller 7zip unrar
@@ -349,7 +349,7 @@ pacman -Q wacomtablet &>/dev/null && sudo pacman -R --noconfirm wacomtablet
 # OpenVPN support
 pkg_install networkmanager-openvpn
 
-# wget (Brave is in the Flatpak list above)
+# wget
 pkg_install wget
 
 # KVM/QEMU Virtualization Permissions and Tools
@@ -950,7 +950,7 @@ flatpak override --user --unset-env=GTK_MODULES
 # Fix DBUS_SESSION_BUS_ADDRESS being set to "disabled:" on X11 environment pipelines
 grep -q "DBUS_SESSION_BUS_ADDRESS" ~/.xprofile 2>/dev/null || echo 'export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID/bus' >> ~/.xprofile
 
-#brave origin
+# Brave Origin (the only Brave installed; not the Flatpak com.brave.Browser)
 paru -S --needed --noconfirm brave-origin-bin
 
 # Dock: swap COSMIC's default Firefox pin for the system's default browser.
@@ -958,7 +958,7 @@ paru -S --needed --noconfirm brave-origin-bin
 # this script installs. A dock that no longer pins Firefox is left alone.
 browser=$(xdg-settings get default-web-browser 2>/dev/null)
 if [[ -z $browser ]]; then
-  for b in brave-origin.desktop com.brave.Browser.desktop; do
+  for b in brave-origin.desktop; do
     for d in /usr/share/applications /var/lib/flatpak/exports/share/applications; do
       [[ -f $d/$b ]] && { browser=$b; break 2; }
     done
