@@ -71,8 +71,30 @@ drop_orphans() {
 # Install only the Flathub apps that aren't installed yet
 flatpak_install() {
   local app missing=()
+  flatpak_dbus_services
   for app; do flatpak info "$app" &>/dev/null || missing+=("$app"); done
   (( ${#missing[@]} )) && sudo flatpak install -y --noninteractive flathub "${missing[@]}"
+  return 0
+}
+
+# Let the session bus D-Bus-activate Flatpak apps. A launcher with
+# DBusActivatable=true (Extension Manager, many GNOME apps) is started by name
+# through the session bus, not by its Exec= line. The bus finds the Flatpak
+# .service files through XDG_DATA_DIRS, but without systemd it starts before
+# /etc/profile.d/flatpak.sh sets that, so clicking such an app does nothing
+# ("ServiceUnknown ... not provided by any .service files"). Naming the export
+# dirs in the bus's own config fixes it; reloading applies it right away.
+flatpak_dbus_services() {
+  put_file --sudo /etc/dbus-1/session.d/flatpak.conf <<EOF || return 0
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <servicedir>/var/lib/flatpak/exports/share/dbus-1/services</servicedir>
+  <servicedir>$HOME/.local/share/flatpak/exports/share/dbus-1/services</servicedir>
+</busconfig>
+EOF
+  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] && dbus-send --session --dest=org.freedesktop.DBus --type=method_call \
+    /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig 2>/dev/null
   return 0
 }
 
@@ -688,6 +710,7 @@ task cosmic_flatpak_remote cosmic "COSMIC Flatpak remote (COSMIC Store applets/e
 task_cosmic_flatpak_remote() {
   pkg_install flatpak
   flatpak remote-add --if-not-exists --user cosmic https://apt.pop-os.org/cosmic/cosmic.flatpakrepo
+  flatpak_dbus_services
 }
 
 task cosmic_apps cosmic "GTK companion apps: Evince, File Roller, GParted"
@@ -1338,6 +1361,7 @@ task flatpak general "Flatpak with the Flathub remote"
 task_flatpak() {
   pkg_install flatpak
   sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+  flatpak_dbus_services
 }
 
 FLATPAK_APPS=(com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.codium io.github.seadve.Kooha

@@ -16,6 +16,19 @@ setup() { common_setup; }
   called "flatpak remote-add --if-not-exists flathub"
 }
 
+@test "flatpak lets the session bus D-Bus-activate Flatpak apps, once" {
+  t task_flatpak
+  grep -qF "<servicedir>/var/lib/flatpak/exports/share/dbus-1/services</servicedir>" /etc/dbus-1/session.d/flatpak.conf
+  grep -qF "<servicedir>$HOME/.local/share/flatpak/exports/share/dbus-1/services</servicedir>" /etc/dbus-1/session.d/flatpak.conf
+  run flatpak_dbus_services
+  [[ $output != *"wrote /etc/dbus-1/session.d/flatpak.conf"* ]]
+}
+
+@test "installing a Flatpak app also sets up D-Bus activation" {
+  t flatpak_install com.github.tchx84.Flatseal
+  [ -f /etc/dbus-1/session.d/flatpak.conf ]
+}
+
 @test "flatpak_apps installs only missing apps and adds the gearlever alias once" {
   FAKE_FLATPAKS="com.spotify.Client"
   t task_flatpak_apps
