@@ -383,6 +383,97 @@ remove_snappea() {
   return 0
 }
 
+# --- Appearance -------------------------------------------------------------
+# Each desktop leaves theme settings behind that the next one picks up (KDE's
+# GTK settings.ini and Breeze cursor, COSMIC's generated gtk.css, Artix's
+# presets). The look tasks put a desktop back on its own defaults. Nothing is
+# deleted: old files are moved into a dated backup folder.
+
+look_backup_dir() { echo "${XDG_STATE_HOME:-$HOME/.local/state}/artix-toolbox/look-backup-$(date +%Y%m%d)"; }
+
+# move_aside PATH... : move each that exists into the backup folder, under the
+# same path relative to $HOME
+move_aside() {
+  local dir p rel
+  dir=$(look_backup_dir)
+  for p; do
+    [[ -e $p || -L $p ]] || continue
+    rel=${p#"$HOME"/}
+    mkdir -p "$dir/$(dirname "$rel")"
+    rm -rf "${dir:?}/$rel"
+    mv -f "$p" "$dir/$rel" && echo "moved aside: $p"
+  done
+  return 0
+}
+
+# Artix's GTK presets replace GNOME's defaults system-wide (Artix-dark theme,
+# "Premium" cursor, matefaenza icons, Artix wallpaper, window-list extension),
+# so resetting your own settings would land on those again
+drop_artix_presets() {
+  have_pkg artix-gtk-presets || return 0
+  remove_set artix-gtk-presets artix-desktop-presets || return 1
+  sudo dconf update 2>/dev/null
+  sudo glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null
+  return 0
+}
+
+# GTK and Qt theme files any desktop or theming tool left in your home, a
+# fontconfig override (e.g. LXQt's, which forces DPI and hinting) and a Qt
+# platform theme forced on every session. GTK's Files bookmarks are kept.
+reset_toolkit_look() {
+  move_aside ~/.config/gtk-3.0/{gtk.css,gtk-dark.css,colors.css,settings.ini,gtk.css.bak} \
+    ~/.config/gtk-4.0/{gtk.css,gtk-dark.css,colors.css,settings.ini,gtk.css.bak,libadwaita.css,libadwaita-tweaks.css,cosmic} \
+    ~/.gtkrc-2.0 ~/.gtkrc-2.0-kde4 ~/.config/gtkrc ~/.config/gtkrc-2.0 \
+    ~/.icons/default/index.theme ~/.local/share/icons/default/index.theme \
+    ~/.config/qt5ct ~/.config/qt6ct ~/.config/Kvantum \
+    ~/.config/fontconfig/fonts.conf
+  if grep -q '^QT_QPA_PLATFORMTHEME=' /etc/environment 2>/dev/null; then
+    [[ -f /etc/environment.toolbox.bak ]] || sudo cp /etc/environment /etc/environment.toolbox.bak
+    sudo sed -i '/^QT_QPA_PLATFORMTHEME=/d' /etc/environment
+    echo "removed QT_QPA_PLATFORMTHEME from /etc/environment (backup: /etc/environment.toolbox.bak)"
+  fi
+  return 0
+}
+
+# set_default_terminal DESKTOP APP.desktop : the terminal apps and desktops
+# open (xdg-terminal-exec spec, which GLib and the desktops follow)
+set_default_terminal() {
+  local cfg=${XDG_CONFIG_HOME:-$HOME/.config}
+  mkdir -p "$cfg"
+  printf '%s\n' "$2" > "$cfg/$1-xdg-terminals.list"
+  printf '%s\n' "$2" > "$cfg/xdg-terminals.list"
+  echo "default terminal: $2"
+}
+
+# Apps installed from COSMIC's Flatpak remote, and the remote
+remove_cosmic_flatpaks() {
+  flatpak remotes --user --columns=name 2>/dev/null | grep -qx cosmic || return 0
+  local apps
+  apps=$(flatpak list --user --app --columns=application,origin 2>/dev/null | awk '$2 == "cosmic" { print $1 }')
+  [[ -n $apps ]] && flatpak uninstall --user -y --noninteractive $apps
+  flatpak remote-delete --user --force cosmic
+  return 0
+}
+
+# GNOME's appearance keys, which GTK apps on every desktop read, back to their
+# defaults. Needs a session bus.
+reset_gnome_keys() {
+  local k
+  for k in gtk-theme icon-theme cursor-theme cursor-size color-scheme accent-color font-name \
+           document-font-name monospace-font-name; do
+    gsettings reset org.gnome.desktop.interface "$k" 2>/dev/null
+  done
+  for k in picture-uri picture-uri-dark picture-options primary-color secondary-color color-shading-type; do
+    gsettings reset org.gnome.desktop.background "$k" 2>/dev/null
+    gsettings reset org.gnome.desktop.screensaver "$k" 2>/dev/null
+  done
+  for k in theme button-layout titlebar-font; do
+    gsettings reset org.gnome.desktop.wm.preferences "$k" 2>/dev/null
+  done
+  gsettings reset org.gnome.shell.extensions.user-theme name 2>/dev/null
+  return 0
+}
+
 # Install paru (AUR helper) if it isn't installed yet
 ensure_paru() {
   command -v paru >/dev/null && return 0
@@ -953,12 +1044,7 @@ task_plasma_cosmic_leftovers() {
   rmdir ~/.config/xdg-desktop-portal 2>/dev/null
 
   # COSMIC's Flatpak remote and anything installed from it
-  if flatpak remotes --user --columns=name 2>/dev/null | grep -qx cosmic; then
-    local cosmic_apps
-    cosmic_apps=$(flatpak list --user --app --columns=application,origin 2>/dev/null | awk '$2 == "cosmic" { print $1 }')
-    [[ -n $cosmic_apps ]] && flatpak uninstall --user -y --noninteractive $cosmic_apps
-    flatpak remote-delete --user --force cosmic
-  fi
+  remove_cosmic_flatpaks
 
   # GTK theme files COSMIC generated. They override Breeze's colors in every
   # GTK app; Plasma's GTK settings module writes its own on the next login.
@@ -1801,7 +1887,7 @@ task_cosmic_remove_others() {
   return $rc
 }
 
-task gnome_remove_others gnome "Remove KDE Plasma, COSMIC and SnapPea (keeps Haul)"
+task gnome_remove_others gnome "Remove KDE Plasma and COSMIC with all their apps, and SnapPea"
 task_gnome_remove_others() {
   # Only from outside both (log into GNOME first)
   if in_desktop KDE || in_desktop COSMIC; then
@@ -1831,6 +1917,7 @@ task_gnome_remove_others() {
   fi
   # SnapPea is COSMIC's screenshot tool; GNOME has its own
   remove_snappea
+  remove_cosmic_flatpaks
   return $rc
 }
 
@@ -1880,6 +1967,70 @@ PDF_TYPES="application/pdf application/x-bzpdf application/x-gzpdf application/p
 TEXT_TYPES="text/plain text/markdown text/x-log text/xml application/xml application/json application/x-yaml
   application/toml text/x-python application/x-shellscript text/x-shellscript text/x-csrc text/x-chdr
   text/x-c++src text/rust text/css text/javascript application/javascript application/x-zerosize"
+
+task cosmic_look cosmic "Look: COSMIC's defaults (theme, fonts, cursor, wallpaper, terminal)"
+task_cosmic_look() {
+  drop_artix_presets
+  reset_toolkit_look
+  # COSMIC's default fonts (Open Sans, Noto Sans Mono) and terminal
+  pkg_install ttf-opensans noto-fonts cosmic-terminal
+  set_default_terminal cosmic com.system76.CosmicTerm.desktop
+  # COSMIC writes its default theme, wallpaper and interface settings (icons,
+  # fonts) back at the next login when these are missing
+  move_aside ~/.config/cosmic/com.system76.CosmicTheme.* ~/.config/cosmic/com.system76.CosmicThemeBundle.* \
+    ~/.config/cosmic/com.system76.CosmicBackground* ~/.config/cosmic/com.system76.CosmicTk \
+    ~/.config/cosmic/com.system76.CosmicTerm
+  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] && reset_gnome_keys
+  note "COSMIC's default look comes back at your next login. Your old theme files are in $(look_backup_dir)."
+  return 0
+}
+
+task plasma_look plasma "Look: Plasma's defaults (Breeze, fonts, cursor, wallpaper, terminal)"
+task_plasma_look() {
+  drop_artix_presets
+  reset_toolkit_look
+  # Plasma's default fonts (Noto Sans, Hack) and terminal (Konsole, default profile)
+  pkg_install noto-fonts ttf-hack konsole
+  local k
+  for k in font fixed smallestReadableFont toolBarFont menuFont; do
+    kwriteconfig6 --file kdeglobals --group General --key "$k" --delete
+  done
+  kwriteconfig6 --file kdeglobals --group WM --key activeFont --delete
+  kwriteconfig6 --file kdeglobals --group General --key TerminalApplication konsole
+  kwriteconfig6 --file kdeglobals --group General --key TerminalService org.kde.konsole.desktop
+  move_aside ~/.config/konsolerc ~/.local/share/konsole
+  set_default_terminal kde org.kde.konsole.desktop
+  # The plasma-apply tools talk to the running Plasma shell
+  in_desktop KDE || { defer "Plasma's look is applied from inside Plasma"; return; }
+  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] && reset_gnome_keys
+  plasma-apply-lookandfeel --apply org.kde.breeze.desktop
+  plasma-apply-colorscheme BreezeLight
+  plasma-apply-cursortheme breeze_cursors
+  plasma-apply-desktoptheme default
+  kwriteconfig6 --file kdeglobals --group Icons --key Theme breeze
+  kwriteconfig6 --file kdeglobals --group KDE --key widgetStyle Breeze
+  local next=/usr/share/wallpapers/Next
+  [[ -d $next ]] && plasma-apply-wallpaperimage "$next"
+  note "Plasma is back on its default Breeze look. Log out and back in for every app to pick it up. Your old theme files are in $(look_backup_dir)."
+  return 0
+}
+
+task gnome_look gnome "Look: GNOME's defaults (Adwaita, fonts, cursor, wallpaper, terminal)"
+task_gnome_look() {
+  drop_artix_presets
+  reset_toolkit_look
+  # GNOME's default fonts (Adwaita Sans, Adwaita Mono), icons, wallpapers and
+  # terminal (Console)
+  pkg_install adwaita-icon-theme adwaita-fonts gnome-backgrounds gnome-console
+  set_default_terminal gnome org.gnome.Console.desktop
+  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] || { defer "GNOME's look is reset from a desktop session"; return; }
+  reset_gnome_keys
+  # Console back on its defaults (system font, follows the system style)
+  dconf reset -f /org/gnome/Console/
+  gsettings set org.gnome.desktop.default-applications.terminal exec kgx 2>/dev/null
+  note "GNOME is back on its default look. Log out and back in for every app to pick it up. Your old theme files are in $(look_backup_dir)."
+  return 0
+}
 
 task cosmic_defaults cosmic "Default apps: COSMIC Files/Viewer/Edit, Evince, LibreOffice, VLC"
 task_cosmic_defaults() {

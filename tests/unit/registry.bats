@@ -217,7 +217,7 @@ summary_for() {
   summary_for gnome gnome_desktop=ok gnome_greeter=ok gnome_remove_others=later ufw=ok
   [ "$status" -eq 0 ]
   [[ $output == "GNOME migration: 3 of 4 tasks done, 1 waiting for the next run."* ]]
-  [[ $output == *"Waiting until you are logged into GNOME:"*"Remove KDE Plasma, COSMIC and SnapPea"* ]]
+  [[ $output == *"Waiting until you are logged into GNOME:"*"Remove KDE Plasma and COSMIC with all their apps"* ]]
   [[ $output == *" 1. Reboot:  sudo reboot"* ]]
   [[ $output == *" 2. At the text login screen (tuigreet), press F3, choose GNOME"* ]]
   [[ $output == *" 3. Open a terminal in GNOME and finish the migration:"*"--desktop gnome --no-general --yes"* ]]

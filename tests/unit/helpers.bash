@@ -21,6 +21,9 @@ reset_root() {
   # restore files a test edits in place
   [[ -f /etc/nsswitch.conf.orig ]] || cp /etc/nsswitch.conf /etc/nsswitch.conf.orig
   cp /etc/nsswitch.conf.orig /etc/nsswitch.conf
+  [[ -f /etc/environment.orig ]] || cp /etc/environment /etc/environment.orig
+  cp /etc/environment.orig /etc/environment
+  rm -f /etc/environment.toolbox.bak
 }
 
 common_setup() {
@@ -109,7 +112,7 @@ dinitctl() {
 
 for _cmd in flatpak usermod groupadd curl git paru makepkg modprobe lsmod chronyc nmcli xdg-mime \
             xdg-settings kwriteconfig6 kreadconfig6 qdbus6 gsettings dconf rustup pkill gtk-update-icon-cache \
-            update-desktop-database setleds dbus-update-activation-environment just vercmp; do
+            update-desktop-database setleds glib-compile-schemas plasma-apply-lookandfeel plasma-apply-colorscheme plasma-apply-cursortheme plasma-apply-desktoptheme plasma-apply-wallpaperimage dbus-update-activation-environment just vercmp; do
   eval "$_cmd() { log_call \"$_cmd \$*\"; return 0; }"
 done
 unset _cmd

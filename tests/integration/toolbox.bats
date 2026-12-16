@@ -21,7 +21,7 @@ setup_file() {
   run "$TOOLBOX" --desktop gnome --dry-run
   [ "$status" -eq 0 ]
   [[ $output == *"Install GNOME (gnome-session-sysvinit, no GDM)"* ]]
-  [[ $output == *"Remove KDE Plasma, COSMIC and SnapPea"* ]]
+  [[ $output == *"Remove KDE Plasma and COSMIC with all their apps"* ]]
   [[ $output == *"GNOME migration: "*" tasks done."* ]]
   ! pacman -Q gnome-shell
 }
