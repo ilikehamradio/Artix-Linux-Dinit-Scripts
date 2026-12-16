@@ -139,17 +139,48 @@ if ! grep -q 'cosmic-greeter-start' /etc/greetd/config.toml 2>/dev/null; then
 fi
 grep -q '^vt = 7$' /etc/greetd/config.toml || sudo sed -i 's/^vt = .*/vt = 7/' /etc/greetd/config.toml
 
-# COSMIC's login helper has no dinit service, so add one
+# COSMIC's login helper has no dinit service, so add one. Its output goes to
+# a log file: without one dinit prints it on the console, so its "failed to
+# connect to journald" (no systemd) showed on screen before the login screen.
+# Started before greetd so the greeter doesn't wait for it.
 put_file --sudo /etc/dinit.d/cosmic-greeter-daemon <<'EOF'
 type = process
 command = /usr/bin/cosmic-greeter-daemon
 depends-on = dbus
+before = greetd
+logfile = /var/log/dinit/cosmic-greeter-daemon.log
+EOF
+
+# The same journald complaint from cosmic-session lands on the screen at
+# logout: start-cosmic runs the session through a login shell, so that
+# shell sends the session's output to a log file instead (kept under 5 MB).
+put_file --sudo /etc/profile.d/cosmic-session-log.sh <<'EOF'
+# Send COSMIC's session output to a log instead of the screen (see ArtixCosmicDinitScripts.sh)
+case "${BASH_EXECUTION_STRING:-}" in
+  *start-cosmic*--in-login-shell*)
+    _log="$HOME/.local/state/cosmic-session.log"
+    mkdir -p "${_log%/*}"
+    [ "$(stat -c %s "$_log" 2>/dev/null || echo 0)" -gt 5000000 ] && mv -f "$_log" "$_log.old"
+    exec >>"$_log" 2>&1
+    unset _log
+    ;;
+esac
 EOF
 
 # Swap SDDM for greetd at boot (takes effect on reboot)
 [[ -e /etc/dinit.d/boot.d/sddm ]] && sudo rm -f /etc/dinit.d/boot.d/sddm
 [[ -L /etc/dinit.d/boot.d/greetd ]] || sudo ln -sfn ../greetd /etc/dinit.d/boot.d/greetd
 [[ -L /etc/dinit.d/boot.d/cosmic-greeter-daemon ]] || sudo ln -sfn ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
+# Old name of the per-user service starter; userspawn replaced it and the
+# leftover link makes dinit warn at every boot
+[[ -L /etc/dinit.d/boot.d/dinit-user-spawn && ! -e /etc/dinit.d/boot.d/dinit-user-spawn ]] && sudo rm -f /etc/dinit.d/boot.d/dinit-user-spawn
+
+# Password prompts (pkexec, Haul's updates): cosmic-osd is COSMIC's polkit
+# agent. It reaches polkit's helper through a systemd socket, or else runs
+# /usr/libexec/polkit-agent-helper-1. Artix has no systemd and keeps the helper
+# in /usr/lib/polkit-1, so with no link every pkexec fails with "Not
+# authorized. This incident has been reported." without showing a prompt.
+[[ -e /usr/libexec/polkit-agent-helper-1 ]] || { sudo mkdir -p /usr/libexec && sudo ln -sfn /usr/lib/polkit-1/polkit-agent-helper-1 /usr/libexec/polkit-agent-helper-1; }
 
 # Unlock gnome-keyring at login so apps like Nextcloud, Brave and gh stay
 # signed in after a reboot. Without systemd nothing starts or unlocks the
@@ -322,7 +353,8 @@ pkg_install networkmanager-openvpn
 pkg_install wget
 
 # KVM/QEMU Virtualization Permissions and Tools
-pkg_install spice-gtk spice-vdagent virt-manager gnome-boxes libvirt
+pkg_install spice-gtk spice-vdagent virt-manager gnome-boxes libvirt libvirt-dinit
+enable_svc virtlogd libvirtd
 add_groups kvm libvirt wheel storage
 
 # Printing
