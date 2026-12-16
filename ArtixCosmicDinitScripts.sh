@@ -105,7 +105,7 @@ flatpak remote-add --if-not-exists --user cosmic https://apt.pop-os.org/cosmic/c
 sudo flatpak install -y com.nomachine.nxplayer com.protonvpn.www.Locale com.vscodium.codium io.github.seadve.Kooha com.etlegacy.ETLegacy com.brave.Browser com.github.unrud.VideoDownloader it.mijorus.gearlever com.github.tchx84.Flatseal io.dbeaver.DBeaverCommunity com.spotify.Client com.slack.Slack com.nextcloud.desktopclient.nextcloud com.valvesoftware.Steam net.lutris.Lutris org.signal.Signal
 
 # Development SDKs and Native Tools
-sudo pacman -S --needed --noconfirm rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 aspnet-targeting-pack jdk-openjdk libreoffice-fresh system-config-printer traceroute gparted ntfs-3g unzip sshpass vlc vlc-plugins-extra
+sudo pacman -S --needed --noconfirm rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 aspnet-targeting-pack jdk-openjdk libreoffice-fresh system-config-printer traceroute gparted ntfs-3g unzip sshpass vlc vlc-plugins-extra evince file-roller 7zip unrar
 
 #alias for gearlever
 grep -q "alias gearlever=" ~/.bashrc 2>/dev/null || echo "alias gearlever='flatpak run it.mijorus.gearlever'" >> ~/.bashrc
@@ -318,10 +318,54 @@ sudo mkdir -p /etc/modules-load.d
 echo -e "vboxdrv\nvboxnetadp\nvboxnetflt" | sudo tee /etc/modules-load.d/virtualbox.conf
 sudo gpasswd -a "$USER" vboxusers
 
-# Set default text editor mappings to COSMIC Text Editor
-xdg-mime default com.system76.CosmicEdit.desktop text/plain
-xdg-mime default com.system76.CosmicEdit.desktop application/x-zerosize
-xdg-mime default com.system76.CosmicEdit.desktop text/markdown
+# Default file associations. Leftovers from KDE/LXQt point at apps that are no
+# longer installed, so set every common type explicitly.
+mime_default() { local app=$1; shift; xdg-mime default "$app" "$@"; }
+mime_default com.system76.CosmicViewer.desktop image/jpeg image/jpg image/pjpeg image/png \
+  image/gif image/bmp image/x-bmp image/webp image/tiff image/svg+xml image/svg+xml-compressed \
+  image/avif image/heic image/heif image/x-icon image/vnd.microsoft.icon image/jxl \
+  image/x-portable-pixmap image/x-portable-graymap image/x-portable-bitmap
+mime_default org.gnome.Evince.desktop application/pdf application/x-bzpdf application/x-gzpdf \
+  application/postscript image/vnd.djvu application/x-cbz application/x-cbr application/epub+zip
+mime_default libreoffice-writer.desktop application/msword application/rtf text/rtf \
+  application/vnd.openxmlformats-officedocument.wordprocessingml.document \
+  application/vnd.openxmlformats-officedocument.wordprocessingml.template \
+  application/vnd.ms-word.document.macroenabled.12 application/vnd.ms-word.template.macroenabled.12 \
+  application/vnd.oasis.opendocument.text application/vnd.oasis.opendocument.text-template \
+  application/vnd.oasis.opendocument.text-flat-xml application/vnd.wordperfect application/x-doc
+mime_default libreoffice-calc.desktop application/vnd.ms-excel \
+  application/vnd.openxmlformats-officedocument.spreadsheetml.sheet \
+  application/vnd.openxmlformats-officedocument.spreadsheetml.template \
+  application/vnd.ms-excel.sheet.macroenabled.12 application/vnd.ms-excel.sheet.binary.macroenabled.12 \
+  application/vnd.oasis.opendocument.spreadsheet application/vnd.oasis.opendocument.spreadsheet-template \
+  application/vnd.oasis.opendocument.spreadsheet-flat-xml text/csv text/tab-separated-values
+mime_default libreoffice-impress.desktop application/vnd.ms-powerpoint \
+  application/vnd.openxmlformats-officedocument.presentationml.presentation \
+  application/vnd.openxmlformats-officedocument.presentationml.slideshow \
+  application/vnd.openxmlformats-officedocument.presentationml.template \
+  application/vnd.ms-powerpoint.presentation.macroenabled.12 \
+  application/vnd.oasis.opendocument.presentation application/vnd.oasis.opendocument.presentation-template
+mime_default libreoffice-draw.desktop application/vnd.oasis.opendocument.graphics \
+  application/vnd.visio application/vnd.ms-visio.drawing.main+xml
+mime_default libreoffice-math.desktop application/vnd.oasis.opendocument.formula
+mime_default com.system76.CosmicEdit.desktop text/plain text/markdown text/x-log text/xml \
+  application/xml application/json application/x-yaml application/toml text/x-python \
+  application/x-shellscript text/x-shellscript text/x-csrc text/x-chdr text/x-c++src text/rust \
+  text/css text/javascript application/javascript application/x-zerosize
+mime_default brave-origin.desktop text/html application/xhtml+xml x-scheme-handler/http \
+  x-scheme-handler/https x-scheme-handler/about x-scheme-handler/unknown
+mime_default com.system76.CosmicFiles.desktop inode/directory inode/mount-point
+mime_default org.gnome.FileRoller.desktop application/zip application/x-zip-compressed \
+  application/x-7z-compressed application/x-rar application/vnd.rar application/x-rar-compressed \
+  application/x-tar application/x-compressed-tar application/x-bzip-compressed-tar \
+  application/x-xz-compressed-tar application/x-zstd-compressed-tar application/gzip \
+  application/x-gzip application/x-bzip2 application/x-xz application/zstd
+mime_default vlc.desktop video/mp4 video/x-matroska video/webm video/quicktime video/x-msvideo \
+  video/avi video/x-avi video/mpeg video/x-mpeg video/x-mpeg2 video/ogg video/3gpp video/3gpp2 \
+  video/x-flv video/flv video/x-m4v video/x-ms-wmv video/x-ms-asf video/mp2t video/dv \
+  application/x-matroska audio/mpeg audio/x-mp3 audio/mp4 audio/x-m4a audio/aac audio/flac \
+  audio/x-flac audio/ogg audio/x-vorbis+ogg audio/opus audio/webm audio/x-wav audio/x-ms-wma \
+  audio/mpegurl audio/x-mpegurl audio/x-scpls
 
 # SnapPea screenshot / screen recording tool, built from source.
 # Builds upstream main plus the fixes from my fork that are still open as PRs:
