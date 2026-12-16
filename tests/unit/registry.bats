@@ -56,7 +56,7 @@ pos() { local i; for i in "${!TASK_IDS[@]}"; do [[ ${TASK_IDS[$i]} == "$1" ]] &&
   (( $(pos brave) < $(pos gnome_dash) ))
   (( $(pos cosmic_remove_others) < $(pos cosmic_defaults) ))
   (( $(pos gnome_remove_others) < $(pos gnome_defaults) ))
-  # tuigreet needs greetd, which the COSMIC package removal takes away
+  # regreet needs greetd, which the COSMIC package removal takes away
   (( $(pos plasma_remove_gnome) < $(pos plasma_remove_cosmic) ))
   (( $(pos plasma_desktop) < $(pos plasma_remove_cosmic) ))
   # Num Lock reads which desktops are installed
@@ -219,7 +219,7 @@ summary_for() {
   [[ $output == "GNOME migration: 3 of 4 tasks done, 1 waiting for the next run."* ]]
   [[ $output == *"Waiting until you are logged into GNOME:"*"Remove KDE Plasma and COSMIC with all their apps"* ]]
   [[ $output == *" 1. Reboot:  sudo reboot"* ]]
-  [[ $output == *" 2. At the text login screen (tuigreet), press F3, choose GNOME"* ]]
+  [[ $output == *" 2. At the login screen, pick GNOME from the session list"* ]]
   [[ $output == *" 3. Open a terminal in GNOME and finish the migration:"*"--desktop gnome --no-general --yes"* ]]
   # The per-task list stays in the log
   [[ $output != *"[ OK ]"* ]]
@@ -334,7 +334,7 @@ queue_for() {
   XDG_CURRENT_DESKTOP=COSMIC
   FINISH_QUEUED=gnome
   summary_for gnome gnome_desktop=ok gnome_remove_others=later
-  [[ $output == *" 2. At the text login screen (tuigreet), press F3, choose GNOME"* ]]
+  [[ $output == *" 2. At the login screen, pick GNOME from the session list"* ]]
   [[ $output == *" 3. When you log into GNOME, a terminal opens on its own and finishes the"* ]]
   [[ $output == *"If no terminal opens, run:  $HOME/.local/state/artix-toolbox/finish/finish"* ]]
   [[ $output != *"--no-general"* ]]

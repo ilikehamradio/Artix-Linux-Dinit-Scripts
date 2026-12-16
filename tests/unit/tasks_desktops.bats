@@ -233,10 +233,10 @@ fake_greetd() {
 
 @test "plasma_remove_gnome keeps GNOME Boxes" {
   FAKE_GROUP[gnome-extra]="gnome-boxes gnome-weather"
-  installed gnome-boxes gnome-weather gnome-shell greetd-tuigreet
+  installed gnome-boxes gnome-weather gnome-shell greetd-tuigreet greetd-regreet
   t task_plasma_remove_gnome
   have_pkg gnome-boxes
-  ! have_pkg gnome-weather && ! have_pkg greetd-tuigreet
+  ! have_pkg gnome-weather && ! have_pkg greetd-tuigreet && ! have_pkg greetd-regreet
 }
 
 @test "plasma_remove_cosmic waits until you're out of COSMIC or GNOME" {
@@ -372,32 +372,44 @@ fake_greetd() {
   called "pkg_install blocaled"
 }
 
-@test "gnome_greeter is fatal without tuigreet" {
+@test "gnome_greeter is fatal without regreet" {
   fake_greetd
+  stub_cmd sway
   run task_gnome_greeter
   [ "$status" -eq 2 ]
 }
 
-@test "gnome_greeter sets up tuigreet on VT 7 without a PAM service line" {
+@test "gnome_greeter sets up regreet in sway on VT 7 without a PAM service line" {
   fake_greetd
-  stub_cmd tuigreet
-  installed sddm-dinit
+  stub_cmd regreet
+  stub_cmd sway
+  installed sddm-dinit gdm-dinit
   ln -s ../sddm /etc/dinit.d/boot.d/sddm
+  ln -s ../gdm /etc/dinit.d/boot.d/gdm
   t task_gnome_greeter
   called "pacman -Rdd --noconfirm sddm-dinit"
+  called "pacman -Rdd --noconfirm gdm-dinit"
   grep -qx 'vt = 7' /etc/greetd/config.toml
-  grep -qx 'command = "tuigreet --time --remember --remember-session --asterisks"' /etc/greetd/config.toml
+  grep -qx 'command = "sway --config /etc/greetd/sway-config"' /etc/greetd/config.toml
+  grep -qx 'exec "regreet; swaymsg exit"' /etc/greetd/sway-config
   ! grep -q '^service' /etc/greetd/config.toml
-  [ "$(stat -c '%U %a' /var/cache/tuigreet)" = "greeter 755" ]
-  [ -L /etc/dinit.d/boot.d/greetd ] && [ ! -L /etc/dinit.d/boot.d/sddm ]
+  [ -f /etc/greetd/config.toml.bak ]
+  [ "$(stat -c '%U %a' /var/lib/regreet)" = "greeter 755" ]
+  [ "$(stat -c '%U %a' /var/log/regreet)" = "greeter 755" ]
+  [ -L /etc/dinit.d/boot.d/greetd ] && [ ! -L /etc/dinit.d/boot.d/sddm ] && [ ! -L /etc/dinit.d/boot.d/gdm ]
 }
 
-@test "gnome_greeter leaves a tuigreet config alone" {
+@test "gnome_greeter replaces an old tuigreet config, and leaves its own alone" {
   fake_greetd
-  stub_cmd tuigreet
-  printf '[default_session]\ncommand = "tuigreet --cmd sway"\n' > /etc/greetd/config.toml
+  stub_cmd regreet
+  stub_cmd sway
+  printf '[default_session]\ncommand = "tuigreet --time"\n' > /etc/greetd/config.toml
   t task_gnome_greeter
-  grep -q 'tuigreet --cmd sway' /etc/greetd/config.toml
+  grep -q 'sway --config /etc/greetd/sway-config' /etc/greetd/config.toml
+  grep -q tuigreet /etc/greetd/config.toml.bak
+  printf '\n# mine\n' | tee -a /etc/greetd/config.toml >/dev/null
+  t task_gnome_greeter
+  grep -qx '# mine' /etc/greetd/config.toml
 }
 
 @test "gnome_keyring: PAM greetd service and session bus" {

@@ -21,7 +21,8 @@
 # - GNOME: Artix stopped supporting GNOME at 49 (forum.artixlinux.org topic
 #   8700). gnome-session leaves starting gnome-shell and the settings daemons to
 #   systemd; galaxy's gnome-session-sysvinit supplies that piece instead. It
-#   conflicts with GDM, so GNOME logs in through greetd + tuigreet.
+#   conflicts with GDM, so GNOME logs in through greetd + regreet (a graphical
+#   login screen, run inside a minimal sway; Artix doesn't package cage).
 
 TOOLBOX_NAME="Artix Linux Toolbox"
 TOOLBOX_VERSION="1.0.0"
@@ -444,7 +445,7 @@ remove_gnome() {
   keep=$(IFS='|'; echo "$*")
   pkgs=$( { pacman -Sgq gnome gnome-extra 2>/dev/null; printf '%s\n' gnome-session-sysvinit gnome-shell \
       mutter gnome-shell-extensions gnome-tweaks gnome-browser-connector extension-manager esettingsd \
-      greetd-tuigreet gdm gdm-dinit; } | sort -u | grep -vxE "${keep:-^$}" )
+      greetd-tuigreet greetd-regreet sway gdm gdm-dinit; } | sort -u | grep -vxE "${keep:-^$}" )
   if ! remove_set $pkgs; then
     echo "warning: GNOME package removal failed; check pacman output above" >&2
     return 1
@@ -454,7 +455,7 @@ remove_gnome() {
   [[ -n $REMOVED ]] || return 0
   drop_orphans
   # GNOME Shell extensions (and Extension Manager), the Files shred script,
-  # tuigreet's memory
+  # the login screen's memory and config
   rm -rf ~/.local/share/gnome-shell ~/.local/share/nautilus ~/.config/nautilus \
     ~/.local/share/gnome-settings-daemon ~/.local/share/gnome-remote-desktop ~/.cache/gnome-software
   # GNOME Shell's, Mutter's and the GNOME apps' settings (extensions, dash,
@@ -466,7 +467,7 @@ remove_gnome() {
   fi
   flatpak info com.mattjakeman.ExtensionManager &>/dev/null \
     && sudo flatpak uninstall -y --noninteractive com.mattjakeman.ExtensionManager
-  sudo rm -rf /var/cache/tuigreet
+  sudo rm -rf /var/cache/tuigreet /var/lib/regreet /var/log/regreet /etc/greetd/sway-config /etc/greetd/regreet.toml
   echo "removed GNOME"
 }
 
@@ -1213,7 +1214,7 @@ task_plasma_cosmic_leftovers() {
 
 task plasma_remove_gnome plasma "Remove GNOME (keeps GNOME Boxes)"
 task_plasma_remove_gnome() {
-  # Before COSMIC's packages: tuigreet needs greetd, which that step removes.
+  # Before COSMIC's packages: regreet needs greetd, which that step removes.
   if in_desktop GNOME; then
     defer "you're logged into GNOME; GNOME is removed from inside Plasma"; return
   fi
@@ -1318,30 +1319,43 @@ task_gnome_esettingsd() {
   pkg_install esettingsd || pkg_install blocaled
 }
 
-task gnome_greeter gnome "Login screen: greetd + tuigreet on VT 7"
+task gnome_greeter gnome "Login screen: greetd + regreet (graphical) on VT 7"
 task_gnome_greeter() {
-  dm_remove sddm-dinit
-  pkg_install greetd greetd-dinit greetd-tuigreet
-  if [[ ! -f /etc/dinit.d/greetd ]] || ! command -v tuigreet &>/dev/null; then
-    echo "ERROR: greetd-dinit or tuigreet did not install; leaving the current display manager alone." >&2
+  dm_remove sddm-dinit gdm-dinit
+  sudo rm -f /etc/dinit.d/boot.d/gdm
+  # regreet needs a Wayland compositor to run in: a minimal sway that exits once
+  # you've logged in. libseat gets the seat from elogind, so no seatd service.
+  pkg_install greetd greetd-dinit sway greetd-regreet
+  if [[ ! -f /etc/dinit.d/greetd ]] || ! command -v regreet &>/dev/null || ! command -v sway &>/dev/null; then
+    echo "ERROR: greetd-dinit, sway or regreet did not install; leaving the current display manager alone." >&2
     return 2
   fi
-  # Where tuigreet remembers the last user and session. Its tmpfiles rule only
-  # makes it at the next boot.
-  sudo install -d -m 755 -o greeter -g greeter /var/cache/tuigreet
-  # No "service" line: greetd logs you in through PAM's "greetd" (/etc/pam.d/greetd)
-  if ! grep -q tuigreet /etc/greetd/config.toml 2>/dev/null; then
+  # regreet's log, and where it remembers the last user and session. Its
+  # tmpfiles rule only makes them at the next boot.
+  sudo install -d -m 755 -o greeter -g greeter /var/log/regreet /var/lib/regreet
+  put_file --sudo /etc/greetd/sway-config <<'EOF' || true
+# Minimal sway that only runs the regreet login screen, then exits
+input * xkb_numlock enabled
+exec "regreet; swaymsg exit"
+EOF
+  put_file --sudo --keep /etc/greetd/regreet.toml <<'EOF' || true
+[GTK]
+application_prefer_dark_theme = true
+EOF
+  # No "service" line: greetd logs you in through PAM's "greetd" (/etc/pam.d/greetd).
+  # A tuigreet config from an older run is replaced (kept as config.toml.bak).
+  if ! grep -q 'sway --config /etc/greetd/sway-config' /etc/greetd/config.toml 2>/dev/null; then
     [[ -f /etc/greetd/config.toml ]] && sudo cp /etc/greetd/config.toml /etc/greetd/config.toml.bak
-    put_file --sudo /etc/greetd/config.toml <<'EOF'
+    put_file --sudo /etc/greetd/config.toml <<'EOF' || true
 [terminal]
 vt = 7
 
 [default_session]
-command = "tuigreet --time --remember --remember-session --asterisks"
+command = "sway --config /etc/greetd/sway-config"
 user = "greeter"
 EOF
   fi
-  # Swap SDDM / COSMIC's greeter for greetd + tuigreet at boot
+  # Swap SDDM / GDM / COSMIC's greeter for greetd + regreet at boot
   sudo rm -f /etc/dinit.d/boot.d/cosmic-greeter-daemon
   greetd_at_boot
 }
@@ -1510,7 +1524,7 @@ task_ufw() {
 
 task numlock general "Num Lock on at startup (consoles, login screen, desktop)"
 task_numlock() {
-  # Text consoles and tuigreet's VT
+  # Text consoles (regreet's sway sets Num Lock itself)
   pkg_install kbd
   put_file --sudo /usr/local/lib/numlock-on 755 <<'EOF'
 #!/bin/sh
@@ -2754,7 +2768,7 @@ login_screen_changed() {
 # How to get to DESKTOP at its login screen
 login_how() {
   case $1 in
-    gnome)  echo "At the text login screen (tuigreet), press F3, choose GNOME, then log in." ;;
+    gnome)  echo "At the login screen, pick GNOME from the session list, then log in." ;;
     cosmic) echo "At the COSMIC login screen, log in (COSMIC is the session)." ;;
     plasma) echo "At the SDDM login screen, choose Plasma (bottom left), then log in." ;;
   esac
