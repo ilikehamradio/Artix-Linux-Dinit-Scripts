@@ -222,8 +222,9 @@ pkg_install rustup dotnet-sdk-8.0 nodejs lld npm dotnet-sdk-9.0 dotnet-sdk-10.0 
 pacman -Q cosmic-store &>/dev/null && sudo pacman -Rs --noconfirm cosmic-store
 
 # Haul: prebuilt package from its continuous release, checked against the
-# SHA-256 GitHub publishes. Installed once; after that Haul updates itself.
-if ! pacman -Q haul &>/dev/null; then
+# SHA-256 GitHub publishes. Skipped when any Haul is installed (package or
+# source checkout); after that Haul updates itself.
+if ! command -v haul &>/dev/null; then
   pkg_install curl jq
   haul_asset=$(curl -fsSL https://api.github.com/repos/ilikehamradio/haul/releases/tags/continuous \
     | jq -r '.assets[] | select(.name | endswith("-x86_64.pkg.tar.zst")) | "\(.browser_download_url) \(.digest)"' | head -1)
