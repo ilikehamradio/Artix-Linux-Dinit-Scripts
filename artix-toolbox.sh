@@ -1049,8 +1049,13 @@ task_gnome_desktop() {
   sudo rm -f /etc/dinit.d/boot.d/gdm
   # The whole gnome group except gdm, gnome-remote-desktop (needs systemd),
   # gnome-software (Haul replaces it), epiphany (Brave is the browser) and
-  # gnome-tour
-  pkg_install $(pacman -Sgq gnome | grep -vxE 'gdm|gnome-remote-desktop|gnome-software|epiphany|gnome-tour') \
+  # gnome-tour.
+  # geocode-glib is named first: Artix's repos still carry the old split
+  # geocode-glib-2 and geocode-glib-common, which the newer geocode-glib
+  # replaces (and provides geocode-glib-2). Left to resolve gnome-clocks,
+  # gnome-maps and gnome-settings-daemon's "geocode-glib-2" itself, pacman picks
+  # the stale package and the whole install fails on the conflict.
+  pkg_install geocode-glib $(pacman -Sgq gnome | grep -vxE 'gdm|gnome-remote-desktop|gnome-software|epiphany|gnome-tour') \
     gnome-session-sysvinit gnome-shell-extensions gnome-tweaks file-roller seahorse gnome-keyring
   if [[ ! -x /usr/lib/gnome-session-init-worker || ! -x /usr/bin/gnome-shell ]]; then
     echo "ERROR: GNOME or gnome-session-sysvinit did not install; leaving the login screen alone." >&2
@@ -1982,28 +1987,32 @@ check_selection() {
 # =============================================================================
 UI=
 BACKTITLE="$TOOLBOX_NAME $TOOLBOX_VERSION  --  Artix + dinit setup"
-# Classic blue-screen look for whiptail
+# Green-phosphor terminal look for whiptail (no blue: many terminal themes
+# draw it as a washed-out light blue)
 export NEWT_COLORS='
-root=white,blue
-border=black,lightgray
-window=black,lightgray
+root=green,black
+roottext=green,black
+helpline=green,black
+border=green,black
+window=lightgray,black
 shadow=black,black
-title=blue,lightgray
-button=white,blue
-actbutton=yellow,blue
-compactbutton=black,lightgray
-checkbox=black,lightgray
-actcheckbox=yellow,blue
-entry=black,lightgray
-label=black,lightgray
-listbox=black,lightgray
-actlistbox=yellow,blue
-sellistbox=black,lightgray
-actsellistbox=yellow,blue
-textbox=black,lightgray
-acttextbox=yellow,blue
-helpline=white,blue
-roottext=white,blue
+title=brightgreen,black
+button=black,green
+actbutton=black,brightgreen
+compactbutton=lightgray,black
+checkbox=lightgray,black
+actcheckbox=black,green
+entry=lightgray,black
+label=lightgray,black
+listbox=lightgray,black
+actlistbox=black,green
+sellistbox=brightgreen,black
+actsellistbox=black,brightgreen
+textbox=lightgray,black
+acttextbox=black,green
+emptyscale=,black
+fullscale=,green
+disentry=gray,black
 '
 
 ui_detect() {
@@ -2144,10 +2153,10 @@ declare -gA RESULT=()
 LOG_FILE=
 NOTES_FILE=
 
-c_bold=$'\e[1m' c_blue=$'\e[1;44;37m' c_green=$'\e[32m' c_red=$'\e[31m' c_yellow=$'\e[33m' c_off=$'\e[0m'
-[[ -t 1 ]] || { c_bold= c_blue= c_green= c_red= c_yellow= c_off=; }
+c_bold=$'\e[1m' c_banner=$'\e[1;30;42m' c_green=$'\e[32m' c_red=$'\e[31m' c_yellow=$'\e[33m' c_off=$'\e[0m'
+[[ -t 1 ]] || { c_bold= c_banner= c_green= c_red= c_yellow= c_off=; }
 
-banner() { printf '\n%s %-76s %s\n' "$c_blue" "$*" "$c_off"; }
+banner() { printf '\n%s %-76s %s\n' "$c_banner" "$*" "$c_off"; }
 
 # Keep sudo's timestamp fresh for long runs
 sudo_keepalive() {

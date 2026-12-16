@@ -338,6 +338,12 @@ fake_greetd() {
   ! grep "pacman -S --needed" "$STUB_LOG" | grep -qE ' (gdm|gnome-remote-desktop|gnome-software|epiphany|gnome-tour)( |$)'
 }
 
+@test "gnome_desktop names geocode-glib so pacman doesn't pick the stale geocode-glib-2" {
+  FAKE_GROUP[gnome]="gnome-maps"
+  t task_gnome_desktop || true
+  grep "pacman -S --needed" "$STUB_LOG" | grep -q ' geocode-glib '
+}
+
 @test "gnome_desktop backs up config once the session is there" {
   mkdir -p /usr/lib /usr/bin
   install -m 755 /dev/null /usr/lib/gnome-session-init-worker
