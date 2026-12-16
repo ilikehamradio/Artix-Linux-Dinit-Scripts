@@ -383,6 +383,84 @@ sudo pacman -S --needed --noconfirm base-devel git just jq curl \
     XDG_SESSION_TYPE=wayland 2>/dev/null || true
 ) || echo "warning: SnapPea build/install failed; check output above" >&2
 
+# Battery applet shows a keyboard backlight slider reading "NaN%" on laptops
+# with no kernel kbd_backlight LED (e.g. Acer Nitro: acer_wmi doesn't expose
+# one). UPower reports max brightness 0 and the applet divides by it. Fixed
+# upstream in pop-os/cosmic-applets#1640 (a4459afc), after epoch-1.12.0.
+# Rebuild the installed version as a pacman package with that fix. Only runs
+# on machines without a keyboard backlight; skipped once the repo version
+# already has the fix or our patched build is installed. A repo update to an
+# unpatched version replaces it; re-run the script to patch again.
+if ! compgen -G '/sys/class/leds/*kbd_backlight*' >/dev/null &&
+   ! pacman -Qi cosmic-applets | grep -q '^Validated By *: None'; then
+(
+  set -e
+  ver=$(pacman -Q cosmic-applets | awk '{print $2}')   # e.g. 1:1.12.0-1
+  epoch=${ver%%:*} rest=${ver#*:} pkgver=${rest%-*} pkgrel=${rest##*-}
+  tag=epoch-$pkgver
+  build=$(mktemp -d)
+  trap 'rm -rf "$build"' EXIT
+  git clone --quiet --depth 1 --branch "$tag" https://github.com/pop-os/cosmic-applets.git "$build/check"
+  if grep -q 'max_kbd_brightness.filter(|&max| max > 0)' "$build/check/cosmic-applet-battery/src/app.rs"; then
+    echo "cosmic-applets $tag already hides the empty keyboard backlight slider"
+    exit 0
+  fi
+  sudo pacman -S --needed --noconfirm base-devel git just rustup clang mold
+  # Keep the repo package's runtime deps (Artix: libelogind, not systemd-libs)
+  deps=$(LC_ALL=C pacman -Qi cosmic-applets | sed -n 's/^Depends On *: //p')
+
+  # Same as Arch's PKGBUILD, plus the fix in prepare(). The upstream diff
+  # doesn't apply to 1.12.0 (older nested if), so sed it: works on both forms.
+  cat > "$build/PKGBUILD" <<EOF
+pkgname=cosmic-applets
+pkgver=$pkgver
+pkgrel=$pkgrel
+epoch=$epoch
+pkgdesc='Applets for COSMIC Panel'
+arch=(x86_64)
+url=https://github.com/pop-os/cosmic-applets
+license=(GPL-3.0-only)
+groups=(cosmic)
+depends=($deps)
+makedepends=(cargo clang git just mold)
+source=(git+https://github.com/pop-os/cosmic-applets.git#tag=$tag)
+b2sums=(SKIP)
+EOF
+  cat >> "$build/PKGBUILD" <<'EOF'
+
+prepare() {
+  cd cosmic-applets
+  local app=cosmic-applet-battery/src/app.rs
+  # Hide the slider, and don't pick the keyboard icon, when max brightness is 0
+  sed -i \
+    -e 's/\(if let Some(max_kbd_brightness) = self\.max_kbd_brightness\)\( {\)\{0,1\}$/\1.filter(|\&max| max > 0)\2/' \
+    -e 's/} else if self\.kbd_brightness\.is_some() {$/} else if self.kbd_brightness.is_some() \&\& self.max_kbd_brightness.is_some_and(|max| max > 0) {/' \
+    "$app"
+  grep -q 'max_kbd_brightness.filter(|&max| max > 0)' "$app"
+  grep -q 'is_some_and(|max| max > 0)' "$app"
+  cargo fetch --locked
+  sed 's/lto = "fat"/lto = "thin"/' -i Cargo.toml
+}
+
+build() {
+  cd cosmic-applets
+  RUSTFLAGS+=" -C link-arg=-fuse-ld=mold"
+  just build-release --frozen
+}
+
+package() {
+  cd cosmic-applets
+  just rootdir="${pkgdir}" install
+}
+EOF
+  cd "$build"
+  makepkg -s --noconfirm
+  sudo pacman -U --noconfirm "$build"/cosmic-applets-*.pkg.tar.*
+  # Restart the panel applets so the fix shows without logging out
+  pkill -f '^/usr/bin/cosmic-applet-' 2>/dev/null || true
+) || echo "warning: cosmic-applets keyboard backlight fix failed; check output above" >&2
+fi
+
 # Paru AUR Helper Installation
 sudo pacman -S --needed --noconfirm base-devel git
 rm -rf /tmp/paru && mkdir -p /tmp/paru
