@@ -193,9 +193,14 @@ fake_greetd() {
   [ "$status" -eq 2 ]
 }
 
-@test "plasma_desktop and plasma_apps" {
+@test "plasma_desktop and plasma_apps, without Discover" {
+  FAKE_GROUP[plasma]="plasma-desktop kwin discover"
+  installed discover
   t task_plasma_desktop; t task_plasma_apps
-  have_pkg plasma dolphin kwallet-pam xdg-desktop-portal-kde partitionmanager powerdevil kio-gdrive
+  called "pacman -Rns --noconfirm discover"
+  ! have_pkg discover
+  ! grep "pacman -S --needed" "$STUB_LOG" | grep -qw discover
+  have_pkg plasma-desktop kwin dolphin kwallet-pam xdg-desktop-portal-kde partitionmanager powerdevil kio-gdrive
 }
 
 @test "plasma_cosmic_leftovers clears COSMIC's files, keeping other PAM lines" {
@@ -330,6 +335,30 @@ fake_greetd() {
   called "xdg-mime default org.kde.dolphin.desktop inode/directory"
   called "xdg-mime default org.kde.kate.desktop text/plain"
   called "xdg-mime default org.kde.okular.desktop application/pdf"
+}
+
+@test "plasma_defaults: browser set for KDE, panel pins it, Firefox and Discover launchers go" {
+  touch /usr/share/applications/brave-origin.desktop
+  mkdir -p "$HOME/.local/share/applications"
+  touch "$HOME/.local/share/applications/firefox.desktop"
+  printf '[Default Applications]\ntext/html=firefox.desktop\nimage/png=a.desktop;firefox.desktop;\n' > "$HOME/.config/mimeapps.list"
+  printf '[Containments][2][Applets][5][Configuration][General]\nlaunchers=applications:systemsettings.desktop,applications:org.kde.discover.desktop,preferred://filemanager,preferred://browser,applications:firefox.desktop\n' \
+    > "$HOME/.config/plasma-org.kde.plasma.desktop-appletsrc"
+  t task_plasma_defaults
+  called "xdg-settings set default-web-browser brave-origin.desktop"
+  called "kwriteconfig6 --file kdeglobals --group General --key BrowserApplication brave-origin.desktop"
+  grep -qx 'launchers=applications:systemsettings.desktop,preferred://filemanager,applications:brave-origin.desktop' \
+    "$HOME/.config/plasma-org.kde.plasma.desktop-appletsrc"
+  [ ! -e "$HOME/.local/share/applications/firefox.desktop" ]
+  ! grep -q firefox "$HOME/.config/mimeapps.list"
+  grep -qx 'image/png=a.desktop;' "$HOME/.config/mimeapps.list"
+  rm -f /usr/share/applications/brave-origin.desktop
+}
+
+@test "plasma_defaults drops the empty browser launcher when there's no browser" {
+  printf '[General]\nlaunchers=preferred://filemanager,preferred://browser\n' > "$HOME/.config/plasma-org.kde.plasma.desktop-appletsrc"
+  t task_plasma_defaults
+  grep -qx 'launchers=preferred://filemanager' "$HOME/.config/plasma-org.kde.plasma.desktop-appletsrc"
 }
 
 # --- GNOME -------------------------------------------------------------------

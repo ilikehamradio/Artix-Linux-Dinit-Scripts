@@ -1173,8 +1173,10 @@ task plasma_desktop plasma "Install Plasma and its everyday apps"
 task_plasma_desktop() {
   # The Plasma ISO ships these, but the COSMIC/GNOME setups remove all of KDE,
   # so put back the desktop, its apps and the pieces that tie GTK apps, Wi-Fi,
-  # the wallet and the screen setup into Plasma.
-  pkg_install plasma dolphin konsole kate ark okular gwenview kcalc filelight spectacle \
+  # the wallet and the screen setup into Plasma. The plasma group minus Discover
+  # (pacman and the toolbox handle software here).
+  have_pkg discover && sudo pacman -Rns --noconfirm discover
+  pkg_install $(pacman -Sgq plasma | grep -vx discover) dolphin konsole kate ark okular gwenview kcalc filelight spectacle \
     kwalletmanager kwallet-pam kde-gtk-config breeze-gtk sddm-kcm plasma-nm print-manager \
     xdg-desktop-portal-kde xdg-desktop-portal-gtk ffmpegthumbs kdegraphics-thumbnailers \
     artix-sddm-theme artix-plasma-splash || return 2
@@ -1973,7 +1975,7 @@ EOF
   return 0
 }
 
-task plasma_defaults plasma "Default apps: Dolphin, Gwenview, Okular, Ark, Kate"
+task plasma_defaults plasma "Default apps: Dolphin, Gwenview, Okular, Ark, Kate, your browser"
 task_plasma_defaults() {
   # mime_default only replaces defaults with no working app
   mime_default org.kde.dolphin.desktop inode/directory inode/mount-point
@@ -1989,13 +1991,63 @@ task_plasma_defaults() {
   mime_default org.kde.kate.desktop text/plain application/x-zerosize text/markdown text/x-log text/xml \
     text/x-csrc text/x-chdr text/x-python text/x-shellscript application/x-shellscript application/json \
     text/css application/x-yaml application/toml
+  plasma_browser
+}
+
+# Make the default browser Plasma's browser too, and put it on the panel: the
+# panel's "preferred://browser" launcher shows an empty icon when no browser is
+# set. Launchers and shortcuts for apps that aren't installed (Firefox, Discover)
+# go. The panel is changed through plasmashell, which would overwrite an edit
+# to its file while it runs.
+plasma_browser() {
+  local browser cfg=${XDG_CONFIG_HOME:-$HOME/.config} f
+  browser=$(default_browser)
+  if [[ -n $browser ]]; then
+    kwriteconfig6 --file kdeglobals --group General --key BrowserApplication "$browser"
+    mime_default "$browser" text/html application/xhtml+xml x-scheme-handler/http x-scheme-handler/https
+  else
+    sed -i '/^BrowserApplication=/d' "$cfg/kdeglobals" 2>/dev/null || true
+  fi
+  # Dead shortcuts and default-app entries for Firefox
+  if ! desktop_exists firefox.desktop; then
+    rm -f ~/.local/share/applications/firefox*.desktop ~/Desktop/firefox*.desktop
+    [[ -f $cfg/mimeapps.list ]] && sed -i -E '/^[^=]+=firefox[^;]*\.desktop;?$/d; s/(=|;)firefox[^;]*\.desktop;?/\1/g' "$cfg/mimeapps.list"
+  fi
+  local js
+  js="var b='${browser}';
+panels().forEach(function (p) { p.widgets().forEach(function (w) {
+  if (w.type != 'org.kde.plasma.taskmanager' && w.type != 'org.kde.plasma.icontasks') return;
+  w.currentConfigGroup = ['General'];
+  var l = String(w.readConfig('launchers', '')).split(',').filter(function (x) { return x; });
+  var n = [];
+  l.forEach(function (x) {
+    if (x == 'preferred://browser') x = b ? 'applications:' + b : '';
+    if (/firefox|discover/i.test(x)) x = '';
+    if (x && n.indexOf(x) < 0) n.push(x);
+  });
+  if (n.join(',') != l.join(',')) { w.writeConfig('launchers', n); w.reloadConfig(); }
+}); });"
+  if pgrep -u "$USER" -x plasmashell >/dev/null && [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]]; then
+    qdbus6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "$js" >/dev/null
+  else
+    f=$cfg/plasma-org.kde.plasma.desktop-appletsrc
+    # No panel yet: Plasma builds it at first login, and its browser launcher
+    # then finds the browser set above
+    [[ -f $f ]] || return 0
+    local launch=
+    [[ -n $browser ]] && launch="applications:$browser"
+    sed -i -E "/^launchers=/{ s#preferred://browser#${launch}#; s#applications:[^,]*(firefox|discover)[^,]*##Ig; s/,,+/,/g; s/=,/=/; s/,$//; }" "$f"
+  fi
+  return 0
 }
 
 # Set the default browser from xdg-settings, else Brave Origin if installed.
-# Prints the browser's .desktop name (empty when there's none).
+# One whose .desktop file is gone (Firefox, removed with its desktop) doesn't
+# count. Prints the browser's .desktop name (empty when there's none).
 default_browser() {
   local browser d
   browser=$(xdg-settings get default-web-browser 2>/dev/null)
+  [[ -n $browser ]] && ! desktop_exists "$browser" && browser=
   if [[ -z $browser ]]; then
     for d in /usr/share/applications /var/lib/flatpak/exports/share/applications; do
       [[ -f $d/brave-origin.desktop ]] && { browser=brave-origin.desktop; break; }
