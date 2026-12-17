@@ -46,7 +46,8 @@ common_setup() {
   NOTES_FILE=$BATS_TEST_TMPDIR/notes
   : > "$NOTES_FILE"
 
-  declare -gA FAKE_PKGS=() FAKE_GROUP=() FAKE_REQBY=() FAKE_REPO=()
+  declare -gA FAKE_PKGS=() FAKE_GROUP=() FAKE_REQBY=() FAKE_REPO=() FAKE_KEYS=()
+  FAKE_FAIL_KEY=0
   FAKE_FAIL_REMOVE=0
   FAKE_FAIL_INSTALL=0
 }
@@ -73,6 +74,17 @@ t() { if "$@"; then return 0; else return $?; fi; }
 
 # --- Fakes -------------------------------------------------------------------
 sudo() { "$@"; }
+
+# pacman's keyring: FAKE_KEYS holds the trusted fingerprints, FAKE_FAIL_KEY=1 fails --add
+pacman-key() {
+  log_call "pacman-key $*"
+  case $1 in
+    --list-keys) [[ -n ${FAKE_KEYS[$2]:-} ]] ;;
+    --add) [[ $FAKE_FAIL_KEY == 0 ]] && grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$2" ;;
+    --lsign-key) FAKE_KEYS[$2]=1 ;;
+    --delete) unset "FAKE_KEYS[$2]" ;;
+  esac
+}
 # Accounts are only recorded: later tests still need the container's greeter user
 userdel() { log_call "userdel $*"; }
 groupdel() { log_call "groupdel $*"; }

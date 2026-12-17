@@ -261,14 +261,48 @@ gdm_at_boot() {
 # The gnome-artix pacman repo: gnome-session-sysvinit built to work with GDM,
 # and gdm-artix-support. It goes above [system] because pacman takes a package
 # from the first repo that lists it, and galaxy has a gnome-session-sysvinit of
-# its own that can't be installed next to GDM. The packages aren't signed yet,
-# hence the SigLevel, which applies to this repo only.
+# its own that can't be installed next to GDM. Packages and database are signed,
+# and the key is trusted for pacman here (it signs nothing else).
 GNOME_ARTIX_SERVER=https://github.com/ilikehamradio/gnome-artix-packages/releases/download/stable
+# The key its packages and database are signed with (used for nothing else).
+# Carried here, not downloaded, so trusting it doesn't hinge on the network.
+GNOME_ARTIX_KEY=95344B0F9B714C4C41178FCCC43771DEC5DBD0EF
+gnome_artix_key() {
+  sudo pacman-key --list-keys "$GNOME_ARTIX_KEY" &>/dev/null && return 0
+  local key
+  key=$(mktemp) || return 2
+  cat > "$key" <<'KEY'
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEayQoDxYJKwYBBAHaRw8BAQdAQ9a6b5XT9M8pUHsvHnda/6Ly2axrR1ovDIbH
+I88rupq0WWdub21lLWFydGl4LXBhY2thZ2VzIChwYWNrYWdlIHNpZ25pbmcpIDwy
+NDAwMDc2NDcraWxpa2VoYW1yYWRpb0B1c2Vycy5ub3JlcGx5LmdpdGh1Yi5jb20+
+iJAEExYKADgWIQSVNEsPm3FMTEEXj8zEN3HexdvQ7wUCayQoDwIbAwULCQgHAgYV
+CgkICwIEFgIDAQIeAQIXgAAKCRDEN3HexdvQ74EOAP9+Tgc9Vt3pnxh/Pb4Zv2Ue
+k4quKKI0ZEf5DLfTTS9ijwEAvdL2lz2MoTWpmxU2MEa7hqnO82Oipx9ohYMDByBz
+LAw=
+=CHWx
+-----END PGP PUBLIC KEY BLOCK-----
+KEY
+  if ! sudo pacman-key --add "$key" &>/dev/null; then
+    rm -f "$key"
+    echo "ERROR: could not add the gnome-artix signing key to pacman's keyring (has pacman-key --init been run?)." >&2
+    return 2
+  fi
+  rm -f "$key"
+  if ! sudo pacman-key --lsign-key "$GNOME_ARTIX_KEY" &>/dev/null; then
+    sudo pacman-key --delete "$GNOME_ARTIX_KEY" &>/dev/null
+    echo "ERROR: could not mark the gnome-artix signing key as trusted." >&2
+    return 2
+  fi
+  echo "trusted the gnome-artix signing key $GNOME_ARTIX_KEY"
+}
 gnome_artix_repo() {
   local conf=/etc/pacman.conf
+  gnome_artix_key || return 2
   if ! grep -q '^\[gnome-artix\]' "$conf"; then
     if grep -q '^\[system\]' "$conf"; then
-      sudo sed -i "0,/^\[system\]/s||[gnome-artix]\nSigLevel = Optional TrustAll\nServer = $GNOME_ARTIX_SERVER\n\n[system]|" "$conf"
+      sudo sed -i "0,/^\[system\]/s||[gnome-artix]\nSigLevel = Required\nServer = $GNOME_ARTIX_SERVER\n\n[system]|" "$conf"
     else
       echo "ERROR: no [system] repo in $conf to put [gnome-artix] above; add it by hand." >&2
       return 2

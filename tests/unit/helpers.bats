@@ -195,11 +195,23 @@ setup() { common_setup; }
   [ "$(grep -n '^\[' /etc/pacman.conf | sed -n 2p)" = "$(grep -n '^\[gnome-artix\]' /etc/pacman.conf)" ]
   (( $(grep -n '^\[gnome-artix\]' /etc/pacman.conf | cut -d: -f1) < $(grep -n '^\[system\]' /etc/pacman.conf | cut -d: -f1) ))
   grep -qx "Server = $GNOME_ARTIX_SERVER" /etc/pacman.conf
-  grep -qx 'SigLevel = Optional TrustAll' /etc/pacman.conf
+  grep -qx 'SigLevel = Required' /etc/pacman.conf
+  ! grep -q TrustAll /etc/pacman.conf
+  called "pacman-key --lsign-key $GNOME_ARTIX_KEY"
+  [ "$(call_count 'pacman-key --add')" -eq 1 ]
   called "pacman -Syu --noconfirm"
   t gnome_artix_repo
   [ "$(grep -c '^\[gnome-artix\]' /etc/pacman.conf)" -eq 1 ]
   [ "$(grep -c '^\[system\]' /etc/pacman.conf)" -eq 1 ]
+  [ "$(call_count 'pacman-key --add')" -eq 1 ]
+}
+
+@test "gnome_artix_repo leaves pacman.conf alone when the signing key can't be trusted" {
+  FAKE_FAIL_KEY=1
+  run gnome_artix_repo
+  [ "$status" -eq 2 ]
+  ! grep -q gnome-artix /etc/pacman.conf
+  not_called "pacman -Syu"
 }
 
 @test "gnome_artix_repo refuses a pacman.conf with no [system] repo" {
