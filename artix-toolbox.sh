@@ -383,7 +383,7 @@ remove_kde() {
   kde_pkgs=$( { pacman -Qqg plasma kde-applications 2>/dev/null; \
     printf '%s\n' kwallet artix-plasma-splash artix-sddm-theme kaccounts-providers kaccounts-integration \
       kio-gdrive kdialog kdoctools kwayland-integration sddm sddm-dinit powerdevil print-manager \
-      spectacle partitionmanager transmission-qt; } | sort -u | while read -r p; do pacman -Q "$p" &>/dev/null && echo "$p"; done )
+      spectacle partitionmanager transmission-qt akonadi kdepim-runtime akonadi-calendar; } | sort -u | while read -r p; do pacman -Q "$p" &>/dev/null && echo "$p"; done )
   # -c (cascade): KDE libraries outside these lists (kio, libkgapi, pimcommon,
   # purpose...) depend on kwallet/plasma-activities/kaccounts, and without it
   # pacman refuses the whole transaction and nothing is removed.
@@ -413,7 +413,7 @@ remove_kde() {
     plasma-org.kde.plasma.desktop-appletsrc plasmaparc plasmashellrc plasma-welcomerc plasma-workspace \
     powermanagementprofilesrc spectaclerc Trolltech.conf xdg-desktop-portal-kderc \
     akonadi akonadi_*rc akonadi-firstrunrc bluedevilglobalrc emaildefaults kalendaracrc katemetainfos KDE \
-    kdeglobals.bak* kmail2rc kmailsearchindexingrc korganizerrc krdcrc okular-generator-popplerrc plasma-nm \
+    kdeglobals.bak* kmail2rc kmailsearchindexingrc korganizerrc merkurorc krdcrc okular-generator-popplerrc plasma-nm \
     powerdevil.notifyrc powerdevilrc qt5ct session gtkrc gtkrc-2.0 xsettingsd)
   (cd ~/.local/share && rm -rf baloo dolphin gwenview kactivitymanagerd kate kded6 kio klipper knewstuff3 \
     konsole krunnerstaterc kwalletd okular plasma plasma-systemmonitor sddm \
@@ -1184,6 +1184,20 @@ task_plasma_desktop() {
 task plasma_apps plasma "KDE extras: Partition Manager, Powerdevil, online accounts"
 task_plasma_apps() {
   pkg_install partitionmanager powerdevil print-manager kio-gdrive kaccounts-integration kaccounts-providers
+}
+
+task plasma_pim plasma "Gmail and Google Calendar notifications (Akonadi, KMail, Merkuro)"
+task_plasma_pim() {
+  # Akonadi with its Google and IMAP resources and the new-mail notifier
+  # (kdepim-runtime), the calendar reminder daemon kalendarac (akonadi-calendar,
+  # autostarted by Plasma; it brings Akonadi up at login), KMail and Merkuro to
+  # add accounts and read mail and calendars, and events in the panel clock's
+  # calendar (kdepim-addons). Signing in to Google is yours to do.
+  local had=1
+  have_pkg akonadi kdepim-runtime akonadi-calendar kmail merkuro kdepim-addons || had=0
+  pkg_install akonadi kdepim-runtime akonadi-calendar kmail merkuro kdepim-addons || return 1
+  (( had )) || note "Gmail and Google Calendar notifications: open KMail and add your Gmail address (mail), then Merkuro > Settings > Calendars > Add > Google Groupware (calendar reminders). Each opens a Google sign-in in your browser."
+  return 0
 }
 
 task plasma_session_bus plasma "One session bus for Plasma and PipeWire (sound, volume widget)"

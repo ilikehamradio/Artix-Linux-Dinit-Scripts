@@ -205,6 +205,14 @@ fake_greetd() {
   have_pkg plasma-desktop kwin dolphin kwallet-pam xdg-desktop-portal-kde partitionmanager powerdevil kio-gdrive
 }
 
+@test "plasma_pim installs Akonadi, the notifiers and the apps, and says to sign in once" {
+  t task_plasma_pim
+  have_pkg akonadi kdepim-runtime akonadi-calendar kmail merkuro kdepim-addons
+  [ "$(grep -c "Google sign-in" "$NOTES_FILE")" -eq 1 ]
+  t task_plasma_pim
+  [ "$(grep -c "Google sign-in" "$NOTES_FILE")" -eq 1 ]
+}
+
 @test "plasma_session_bus shares one session bus between Plasma and user dinit" {
   t task_plasma_session_bus
   [ -f /etc/profile.d/dbus-user-bus.sh ] && [ -x /usr/local/lib/wait-session-bus ]
