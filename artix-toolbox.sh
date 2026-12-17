@@ -826,11 +826,8 @@ EOF
 
 task cosmic_snappea cosmic "SnapPea screenshots / screen recording (built from source)"
 task_cosmic_snappea() {
-  # Builds upstream main plus the fixes from my fork that are still open as PRs:
-  #   #50 fix/portal-restart-without-systemd  restart xdg-desktop-portal without systemctl
-  #   #51 feat/copy-and-save-as-shortcuts     Ctrl+C to copy, Ctrl+S to save as
-  # A PR upstream has merged is skipped so their version is used. Skipped once
-  # SnapPea is installed and set as the screenshot portal.
+  # Builds upstream main. Skipped once SnapPea is installed and set as the
+  # screenshot portal.
   # The GNOME setup moves portals.conf aside (GNOME uses its own portals); put it back
   local portals=~/.config/xdg-desktop-portal/portals.conf
   [[ -f $portals.cosmic && ! -f $portals ]] && mv "$portals.cosmic" "$portals"
@@ -841,7 +838,6 @@ task_cosmic_snappea() {
   (
     set -e
     upstream=hojjatabdollahi/snappea
-    fork=https://github.com/ilikehamradio/snappea.git
     src=~/.local/src/snappea
     if [[ -d $src/.git ]]; then
       git -C "$src" fetch --quiet origin main
@@ -853,26 +849,6 @@ task_cosmic_snappea() {
     git merge --abort 2>/dev/null || true
     git checkout --quiet -B main origin/main
     git reset --quiet --hard origin/main
-
-    for pr in 50:fix/portal-restart-without-systemd 51:feat/copy-and-save-as-shortcuts; do
-      num=${pr%%:*} branch=${pr#*:}
-      merged=$(curl -fsSL "https://api.github.com/repos/$upstream/pulls/$num" | jq -r .merged) || merged=unknown
-      if [[ $merged == true ]]; then
-        echo "snappea: PR #$num is merged upstream, using upstream's version"
-        continue
-      fi
-      if ! git fetch --quiet "$fork" "$branch"; then
-        echo "warning: snappea: could not fetch $branch from fork, building without it" >&2
-        continue
-      fi
-      # Also a no-op if upstream already has these commits (e.g. API was unreachable)
-      if git -c user.name=build -c user.email=build@localhost merge --quiet --no-edit FETCH_HEAD; then
-        echo "snappea: applied PR #$num ($branch)"
-      else
-        git merge --abort
-        echo "warning: snappea: $branch no longer merges cleanly with upstream, building without it" >&2
-      fi
-    done
 
     just build-release
     sudo just install
@@ -1726,16 +1702,6 @@ EOF
     echo "appimagetool: OK ($(command -v appimagetool))"
   else
     echo "appimagetool: completed with warnings" >&2
-  fi
-  return 0
-}
-
-task chrony general "Network time sync (chrony)"
-task_chrony() {
-  # Without NTP the clock drifts and captchas / MFA codes fail
-  pkg_install chrony chrony-dinit
-  if [[ ! -e /etc/dinit.d/boot.d/chronyd ]]; then
-    enable_svc chronyd && sleep 2 && sudo chronyc burst 4/4 && sudo chronyc makestep && chronyc tracking
   fi
   return 0
 }

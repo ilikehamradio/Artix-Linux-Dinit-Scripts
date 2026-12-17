@@ -237,18 +237,6 @@ setup() { common_setup; }
   rm -rf /usr/local/lib/appimagetool
 }
 
-@test "chrony is enabled and steps the clock once" {
-  sleep() { :; }
-  t task_chrony
-  have_pkg chrony chrony-dinit
-  called "chronyc makestep"
-  : > "$STUB_LOG"
-  touch /etc/dinit.d/chronyd
-  ln -s ../chronyd /etc/dinit.d/boot.d/chronyd
-  t task_chrony
-  not_called "chronyc"
-}
-
 @test "rclone" {
   t task_rclone
   have_pkg rclone
