@@ -503,6 +503,11 @@ purge_cosmic_files() {
     getent group cosmic-greeter >/dev/null && sudo groupdel cosmic-greeter
     sudo rm -rf /var/lib/cosmic-greeter
   fi
+  # The Num Lock default written for cosmic-comp (and anything else left in
+  # /usr/share/cosmic once the packages that own it are gone)
+  if ! have_pkg cosmic-comp && [[ -d /usr/share/cosmic ]] && ! pacman -Qo /usr/share/cosmic &>/dev/null; then
+    sudo rm -rf /usr/share/cosmic
+  fi
 
   # polkit helper link COSMIC's agent needed (only ours: no package owns it)
   if [[ -L /usr/libexec/polkit-agent-helper-1 ]] && ! pacman -Qo /usr/libexec/polkit-agent-helper-1 &>/dev/null; then
@@ -1157,7 +1162,10 @@ task_plasma_sddm() {
     echo "ERROR: sddm-dinit did not install; no display manager is set to start." >&2
     return 2
   fi
-  [[ -e /etc/dinit.d/boot.d/sddm ]] || sudo dinitctl enable sddm
+  # A boot.d link, not "dinitctl enable": that also starts SDDM right now, and
+  # it takes the screen from the desktop this is running in, mid-run. The link
+  # takes effect on reboot.
+  [[ -L /etc/dinit.d/boot.d/sddm ]] || sudo ln -sfn ../sddm /etc/dinit.d/boot.d/sddm
 }
 
 task plasma_desktop plasma "Install Plasma and its everyday apps"
@@ -1252,9 +1260,14 @@ task_plasma_remove_cosmic() {
     drop_orphans
     note "Apps that kept sign-ins in gnome-keyring (browsers, Nextcloud, gh) will ask you to sign in once more; KWallet keeps them from now on."
   fi
-  # Config greetd left behind (pacman keeps edited files as .pacsave), and
-  # what the COSMIC packages left (the greeter's account went with them)
-  have_pkg greetd || sudo rm -rf /etc/greetd
+  # Config greetd left behind (pacman keeps edited files as .pacsave), its
+  # "greeter" account and log (pacman leaves sysusers accounts), and what the
+  # COSMIC packages left
+  if ! have_pkg greetd; then
+    sudo rm -rf /etc/greetd /var/lib/greetd /var/log/dinit/greetd.log
+    getent passwd greeter >/dev/null && sudo userdel greeter
+    getent group greeter >/dev/null && sudo groupdel greeter
+  fi
   installed_of cosmic-session cosmic-comp | grep -q . || purge_cosmic_files
   return 0
 }

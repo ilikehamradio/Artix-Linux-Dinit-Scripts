@@ -185,7 +185,9 @@ fake_greetd() {
   called "pacman -Rdd --noconfirm greetd-dinit"
   [ ! -L /etc/dinit.d/boot.d/greetd ] && [ ! -L /etc/dinit.d/boot.d/cosmic-greeter-daemon ]
   have_pkg sddm sddm-dinit
-  called "dinitctl enable sddm"
+  [ -L /etc/dinit.d/boot.d/sddm ]
+  not_called "dinitctl enable sddm"
+  not_called "dinitctl start sddm"
 }
 
 @test "plasma_sddm is fatal when sddm-dinit didn't install" {
@@ -263,10 +265,12 @@ fake_greetd() {
 @test "plasma_remove_cosmic removes COSMIC, greetd and gnome-keyring" {
   FAKE_GROUP[cosmic]="cosmic-comp"
   installed cosmic-comp cosmic-session greetd greetd-dinit gnome-keyring seahorse
-  mkdir -p /etc/greetd
+  mkdir -p /etc/greetd /usr/share/cosmic/com.system76.CosmicComp/v1 /var/log/dinit
+  touch /usr/share/cosmic/com.system76.CosmicComp/v1/keyboard_config /var/log/dinit/greetd.log
   t task_plasma_remove_cosmic
   ! have_pkg cosmic-comp && ! have_pkg greetd && ! have_pkg gnome-keyring
-  [ ! -e /etc/greetd ]
+  [ ! -e /etc/greetd ] && [ ! -e /usr/share/cosmic ] && [ ! -e /var/log/dinit/greetd.log ]
+  called "userdel greeter"
 }
 
 @test "plasma_remove_cosmic falls back to one package at a time" {

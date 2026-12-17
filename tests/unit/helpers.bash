@@ -71,6 +71,9 @@ t() { if "$@"; then return 0; else return $?; fi; }
 
 # --- Fakes -------------------------------------------------------------------
 sudo() { "$@"; }
+# Accounts are only recorded: later tests still need the container's greeter user
+userdel() { log_call "userdel $*"; }
+groupdel() { log_call "groupdel $*"; }
 
 pacman() {
   log_call "pacman $*"
