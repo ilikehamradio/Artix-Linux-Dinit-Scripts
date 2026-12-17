@@ -325,3 +325,31 @@ setup() { common_setup; }
   called "groupadd dialout"
   not_called "groupadd uucp"
 }
+
+@test "npu does nothing on a machine without the NPU" {
+  npu_present() { return 1; }
+  t task_npu
+  not_called "modprobe"
+  [ ! -e /etc/modules-load.d/amdxdna.conf ]
+}
+
+@test "npu: firmware, driver at boot, device rule and memlock limit" {
+  npu_present() { return 0; }
+  xrt_ready() { return 0; }
+  stub_cmd modinfo; stub_cmd udevadm
+  t task_npu
+  called "pacman -S --needed --noconfirm linux-firmware-other"
+  [ "$(cat /etc/modules-load.d/amdxdna.conf)" = amdxdna ]
+  grep -q 'SUBSYSTEM=="accel"' /etc/udev/rules.d/70-amdxdna.rules
+  grep -q 'hard memlock unlimited' /etc/security/limits.d/99-amdxdna.conf
+  called "modprobe amdxdna"
+  called "udevadm trigger --subsystem-match=accel"
+  rm -f /etc/udev/rules.d/70-amdxdna.rules /etc/security/limits.d/99-amdxdna.conf
+}
+
+@test "npu fails without the kernel driver" {
+  npu_present() { return 0; }
+  stub_cmd modinfo 1
+  ! t task_npu
+  not_called "modprobe amdxdna"
+}

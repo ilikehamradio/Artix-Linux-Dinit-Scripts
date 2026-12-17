@@ -19,7 +19,8 @@ Old-school terminal menus (whiptail, or dialog):
   finishes the job.
 - **General setup**: one entry per piece of the old scripts (system update,
   UFW, time sync, basic VM support, Quickemu, VirtualBox, Num Lock at startup,
-  printing, paru, Flatpak apps, Ollama, Starship, ...), all ticked by default.
+  printing, paru, Flatpak apps, Ollama, Starship, the AMD Ryzen AI NPU driver
+  stack on machines that have one, ...), all ticked by default.
   That includes the Haul app store (pacman, AUR, Flatpak, AppImage), which is
   offered whichever desktop you pick.
 - **GNOME extensions**: when GNOME is the desktop, pick which of the popular
@@ -31,7 +32,8 @@ What each desktop gets, roughly:
   SnapPea screenshots, the Network+ applet, launcher and dock fixes.
 - **KDE Plasma**: SDDM, the everyday KDE apps (no Discover), Gmail and Google
   Calendar notifications (Akonadi, KMail, Merkuro), a shared session bus so
-  sound works, and Dolphin, KWin, Print key and lock screen fixes.
+  sound works, a KWallet that opens with your login instead of prompting, and
+  Dolphin, KWin, Print key and lock screen fixes.
 - **GNOME**: Artix dropped GNOME support at 49, so the session leader and the
   GDM glue come from the
   [gnome-artix](https://github.com/ilikehamradio/gnome-artix-packages) repo,
@@ -56,17 +58,12 @@ Without the menus:
 
 `--help` has the full list of options.
 
-## Other scripts
+## Other script
 
 Standalone, not part of the toolbox:
 
 - `aur-atomic-arch-audit.sh`: audits a machine for the June 2026 "Atomic Arch"
   AUR supply-chain attack.
-- `fixkdewalletannoyance.sh`: stops KWallet's focus-stealing password prompts
-  on Plasma.
-- `fix-cursor-classic-ide.sh`: makes Cursor open as the classic IDE with a
-  clean empty session.
-- `setup-npu-artix.sh`: enables the AMD NPU (Hawk Point) on Artix + dinit.
 
 ## Tests
 

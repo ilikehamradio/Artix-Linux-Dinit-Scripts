@@ -528,6 +528,12 @@ remove_kde() {
   # GTK torrent client in place of the Qt one
   pkg_install transmission-gtk
 
+  # What plasma_kwallet set up: with ksecretd gone, its claim on the secret
+  # service would keep gnome-keyring from starting on demand
+  grep -qs ksecretd ~/.local/share/dbus-1/services/org.freedesktop.secrets.service \
+    && rm -f ~/.local/share/dbus-1/services/org.freedesktop.secrets.service
+  rm -f ~/.config/autostart/zz-kwallet-pam-unlock.desktop
+
   # No KDE left to remove (cleaned up on an earlier run): leave config that
   # other apps have since created alone
   [[ -n $kde_pkgs ]] || return 0
@@ -2036,6 +2042,102 @@ task_gaming_limits() {
     || echo "$USER hard nofile 524288" | sudo tee -a /etc/security/limits.conf >/dev/null
 }
 
+# The AMD Ryzen AI NPU this task knows: Hawk Point (Ryzen 7 250 and kin), PCI 1022:1502
+npu_present() {
+  local d
+  for d in /sys/bus/pci/devices/*; do
+    [[ $(cat "$d/vendor" 2>/dev/null) == 0x1022 && $(cat "$d/device" 2>/dev/null) == 0x1502 ]] && return 0
+  done
+  return 1
+}
+
+xrt_ready() { [[ -f /opt/xilinx/xrt/setup.sh ]] && compgen -G '/opt/xilinx/xrt/lib/libxrt_driver_xdna.so.2*' >/dev/null; }
+
+# XRT and the NPU plugin from the repos when they carry them, otherwise built
+# from amd/xdna-driver (several minutes)
+npu_xrt() {
+  xrt_ready && return 0
+  if pacman -Si xrt-base &>/dev/null && pacman -Si xrt-plugin-amdxdna &>/dev/null; then
+    pkg_install xrt-base xrt-npu xrt-plugin-amdxdna
+    return
+  fi
+  local src=${XDG_CACHE_HOME:-$HOME/.cache}/artix-toolbox/xdna-driver
+  pkg_install base-devel git cmake ninja jq boost libdrm ocl-icd protobuf rapidjson python pybind11 elfutils libffi || return 1
+  if [[ -d $src/.git ]]; then
+    git -C "$src" submodule update --init --recursive || return 1
+  else
+    mkdir -p "${src%/*}" && git clone --recursive https://github.com/amd/xdna-driver.git "$src" || return 1
+  fi
+  (cd "$src" && sudo ./tools/amdxdna_deps.sh) || return 1
+  (cd "$src/xrt/build" && ./build.sh -npu -opt) || return 1
+  (cd "$src/build" && XRT_FLAVOR=arch ./build.sh -release) || return 1
+  (cd "$src/xrt/build/arch" && makepkg -p PKGBUILD-xrt-base --noconfirm --skipchecksums \
+    && sudo pacman -U --noconfirm xrt-base-*.pkg.tar.zst \
+    && makepkg -p PKGBUILD-xrt-npu --noconfirm --skipchecksums \
+    && sudo pacman -U --noconfirm xrt-npu-*.pkg.tar.zst) || return 1
+  # --nodeps: the plugin package asks for the DKMS driver; the kernel's own amdxdna is used
+  (cd "$src/build/arch" && makepkg -p PKGBUILD-xrt-plugin-amdxdna --noconfirm --skipchecksums --nodeps \
+    && sudo pacman -U --noconfirm --nodeps xrt-plugin-amdxdna-*.pkg.tar.zst) || return 1
+  xrt_ready
+}
+
+task npu general "AMD Ryzen AI NPU: driver, firmware, XRT (only where there is one)"
+task_npu() {
+  # For the Hawk Point NPU (PCI 1022:1502) with the kernel's own amdxdna driver
+  # (Linux 7.0+). Nothing on Linux runs models on this NPU yet (not Ollama
+  # either); this gets the driver stack ready for when something does.
+  if ! npu_present; then
+    echo "no AMD NPU (1022:1502) in this machine"; return 0
+  fi
+  if ! modinfo amdxdna &>/dev/null; then
+    echo "warning: this kernel has no amdxdna driver (needs Linux 7.0 or newer)" >&2; return 1
+  fi
+  local fw=/lib/firmware/amdnpu/1502_00 grub=/etc/default/grub rc=0 reboot=
+
+  # The NPU needs the IOMMU on for its memory transfers
+  if ! { grep -q 'amd_iommu=on' /proc/cmdline && grep -q 'iommu=pt' /proc/cmdline; }; then
+    reboot=1
+    if sudo grep -qE "^GRUB_CMDLINE_LINUX_DEFAULT=(['\"]).*\1[[:space:]]*$" "$grub" 2>/dev/null; then
+      if ! sudo grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=.*amd_iommu=on' "$grub"; then
+        sudo sed -i -E "s/^(GRUB_CMDLINE_LINUX_DEFAULT=)(['\"])(.*)\2[[:space:]]*$/\1\2\3 amd_iommu=on iommu=pt\2/" "$grub"
+        command -v grub-mkconfig >/dev/null && sudo grub-mkconfig -o /boot/grub/grub.cfg
+      fi
+      note "Reboot for the NPU: the kernel options amd_iommu=on iommu=pt were added to GRUB."
+    else
+      note "The NPU needs the kernel options amd_iommu=on iommu=pt; add them to your bootloader (no GRUB_CMDLINE_LINUX_DEFAULT found in $grub)."
+    fi
+  fi
+
+  # Firmware, and the two links the driver loads it by when they're missing or dangling
+  pkg_install linux-firmware-other || return 1
+  if [[ -d $fw ]]; then
+    [[ -e $fw/npu.sbin.zst ]] || sudo ln -sf npu.sbin.1.5.2.380.zst "$fw/npu.sbin.zst"
+    [[ -e $fw/npu_7.sbin.zst ]] || sudo ln -sf npu.sbin.1.5.5.391.zst "$fw/npu_7.sbin.zst"
+  fi
+
+  npu_xrt || { echo "warning: XRT (the NPU's userspace) could not be installed" >&2; rc=1; }
+
+  # Driver at boot, the device open to the render group, and no cap on locked memory
+  echo amdxdna | put_file --sudo /etc/modules-load.d/amdxdna.conf || true
+  put_file --sudo /etc/udev/rules.d/70-amdxdna.rules <<'EOF' || true
+SUBSYSTEM=="accel", KERNEL=="accel*", GROUP="render", MODE="0666"
+EOF
+  put_file --sudo /etc/security/limits.d/99-amdxdna.conf <<'EOF' && note "Log out and back in for the NPU's memory-lock limit to apply."
+* soft memlock unlimited
+* hard memlock unlimited
+EOF
+
+  sudo modprobe amdxdna || { echo "warning: could not load amdxdna; check dmesg" >&2; return 1; }
+  sudo udevadm control --reload-rules
+  sudo udevadm trigger --subsystem-match=accel --action=add
+  sudo udevadm settle
+  # Without the IOMMU options the device only shows up after the reboot
+  if [[ -z $reboot && ! -e /dev/accel/accel0 ]]; then
+    echo "warning: /dev/accel/accel0 is missing; the NPU is not usable until it appears (check dmesg)" >&2; rc=1
+  fi
+  return $rc
+}
+
 task steam_link general "Link Flatpak Steam's games to ~/Games/Steam/common"
 task_steam_link() {
   mkdir -p ~/Games/Steam
@@ -2188,6 +2290,38 @@ auth required pam_env.so
 account include system-local-login
 password include system-local-login
 session include system-local-login
+EOF
+  return 0
+}
+
+task plasma_kwallet plasma "KWallet: opens with your login, no password prompts"
+task_plasma_kwallet() {
+  # KWallet's password window steals focus whenever an app asks for a secret
+  # while the wallet is closed. kwallet-pam opens the wallet at login when its
+  # password is your login password; this keeps it open for the session, makes
+  # ksecretd the secret service apps talk to, and hands it the login password
+  # before anything asks. Only kwalletrc's [Wallet] keys below are changed.
+  local kv
+  for kv in 'Enabled=true' 'First Use=false' 'Close When Idle=false' 'Close on Screensaver=false' \
+            'Leave Open=true' 'Prompt on Open=false' 'Idle Time=999999' 'Launch Manager=false'; do
+    kwriteconfig6 --file kwalletrc --group Wallet --key "${kv%%=*}" "${kv#*=}"
+  done
+  put_file ~/.local/share/dbus-1/services/org.freedesktop.secrets.service <<'EOF' || true
+[D-BUS Service]
+Name=org.freedesktop.secrets
+Exec=/usr/bin/ksecretd
+EOF
+  # Early in Plasma's startup, and only in Plasma
+  put_file ~/.config/autostart/zz-kwallet-pam-unlock.desktop <<'EOF' || true
+[Desktop Entry]
+Type=Application
+Name=KWallet silent PAM unlock
+Comment=Unlock KWallet from login credentials without prompting
+Exec=/bin/sh -c 'if [ -n "$PAM_KWALLET5_LOGIN" ]; then /usr/bin/ksecretd >/dev/null 2>&1 & sleep 0.4; /usr/lib/pam_kwallet_init; fi'
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=0
+X-KDE-StartupNotify=false
 EOF
   return 0
 }

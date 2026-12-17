@@ -961,3 +961,12 @@ fake_ego() {
   not_called "dconf reset -f /org/gnome/desktop/"
   [ ! -e "$HOME/.config/nautilus" ]
 }
+
+@test "plasma_kwallet: wallet stays open, ksecretd is the secret service, unlock only in Plasma" {
+  t task_plasma_kwallet
+  called "kwriteconfig6 --file kwalletrc --group Wallet --key Prompt on Open false"
+  called "kwriteconfig6 --file kwalletrc --group Wallet --key Leave Open true"
+  grep -qx 'Exec=/usr/bin/ksecretd' "$HOME/.local/share/dbus-1/services/org.freedesktop.secrets.service"
+  grep -qx 'OnlyShowIn=KDE;' "$HOME/.config/autostart/zz-kwallet-pam-unlock.desktop"
+  grep -q pam_kwallet_init "$HOME/.config/autostart/zz-kwallet-pam-unlock.desktop"
+}
