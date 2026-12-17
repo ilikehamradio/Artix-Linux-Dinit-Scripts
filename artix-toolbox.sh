@@ -281,14 +281,51 @@ in_desktop() { [[ "${XDG_CURRENT_DESKTOP:-}" == *"$1"* ]]; }
 # Back up ~/.config once, before a new desktop writes its own settings
 backup_config() { [[ -d ~/.config.$1 ]] || cp -a ~/.config ~/.config."$1"; }
 
-# Remove display-manager service packages. sddm-dinit, greetd-dinit and
-# gdm-dinit all provide init-displaymanager, and --noconfirm answers "no" to
-# swapping one for another, so the install would silently fail and the machine
-# would boot with no display manager.
+# The *-dinit display manager packages conflict with one another, so the old
+# one has to go before the new one can install. A failed switch must never
+# leave the machine booting to no login screen, so:
+#   dm_fetch   downloads the new one first, while the old is still installed
+#              (-w leaves the conflict alone); the swap then needs no network
+#   dm_remove  notes what it took out and which login screens were set to start
+#   dm_restore puts that back if the new one still fails to install
+dm_fetch() {
+  pacman -Q "$@" &>/dev/null && return 0
+  sudo pacman -Sw --noconfirm "$@" && return 0
+  echo "ERROR: could not download $*; leaving the current login screen alone." >&2
+  return 2
+}
+DM_REMOVED=() DM_LINKS=()
 dm_remove() {
-  local p
-  for p; do pacman -Q "$p" &>/dev/null && sudo pacman -Rdd --noconfirm "$p"; done
+  local p s
+  DM_REMOVED=() DM_LINKS=()
+  for s in sddm gdm greetd cosmic-greeter-daemon; do
+    [[ -L /etc/dinit.d/boot.d/$s ]] && DM_LINKS+=("$s")
+  done
+  for p; do
+    pacman -Q "$p" &>/dev/null && sudo pacman -Rdd --noconfirm "$p" && DM_REMOVED+=("$p")
+  done
   return 0
+}
+# dm_restore NEW-PKG: NEW-PKG (a *-dinit package) didn't make it; undo dm_remove
+dm_restore() {
+  local p s f
+  ((${#DM_REMOVED[@]})) || return 0
+  pacman -Q "$1" &>/dev/null && sudo pacman -Rdd --noconfirm "$1"
+  for p in "${DM_REMOVED[@]}"; do
+    sudo pacman -S --needed --noconfirm "$p" && continue
+    # No network: the copy pacman kept when it was first installed
+    f=$(ls -t /var/cache/pacman/pkg/"$p"-[0-9]*.pkg.tar.zst 2>/dev/null | head -n1)
+    [[ -n $f ]] && sudo pacman -U --noconfirm "$f"
+  done
+  for s in "${DM_LINKS[@]}"; do
+    [[ -e /etc/dinit.d/$s ]] && sudo ln -sfn "../$s" "/etc/dinit.d/boot.d/$s"
+  done
+  if pacman -Q "${DM_REMOVED[@]}" &>/dev/null; then
+    echo "put back the login screen that was there before (${DM_REMOVED[*]})"
+  else
+    echo "ERROR: could not put ${DM_REMOVED[*]} back: no login screen is set to start. Reinstall it before rebooting:  sudo pacman -S ${DM_REMOVED[*]}" >&2
+  fi
+  DM_REMOVED=() DM_LINKS=()
 }
 
 # Start greetd at boot through a boot.d link (not "dinitctl enable", which would
@@ -342,7 +379,10 @@ KEY
     return 2
   fi
   rm -f "$key"
-  if ! sudo pacman-key --lsign-key "$GNOME_ARTIX_KEY" &>/dev/null; then
+  # Signing needs the keyring's own master key; a system set up without
+  # "pacman-key --init" has none yet, and --init only adds what is missing
+  if ! sudo pacman-key --lsign-key "$GNOME_ARTIX_KEY" &>/dev/null &&
+    ! { sudo pacman-key --init &>/dev/null && sudo pacman-key --lsign-key "$GNOME_ARTIX_KEY" &>/dev/null; }; then
     sudo pacman-key --delete "$GNOME_ARTIX_KEY" &>/dev/null
     echo "ERROR: could not mark the gnome-artix signing key as trusted." >&2
     return 2
@@ -861,10 +901,12 @@ task_cosmic_desktop() {
 
 task cosmic_greeter cosmic "Login screen: greetd + cosmic-greeter on VT 7"
 task_cosmic_greeter() {
+  dm_fetch greetd greetd-dinit cosmic-greeter || return 2
   dm_remove sddm-dinit gdm-dinit
   pkg_install greetd greetd-dinit cosmic-greeter
   if [[ ! -f /etc/dinit.d/greetd ]]; then
-    echo "ERROR: greetd-dinit did not install; leaving the current display manager alone." >&2
+    echo "ERROR: greetd-dinit did not install." >&2
+    dm_restore greetd-dinit
     return 2
   fi
   if ! grep -q 'cosmic-greeter-start' /etc/greetd/config.toml 2>/dev/null; then
@@ -975,6 +1017,10 @@ task_cosmic_snappea() {
   pkg_install base-devel git just jq curl \
     gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad-libs \
     wayland mesa libdrm glib2 gtk3 dbus libxkbcommon ffmpeg tesseract tesseract-data-eng
+  # cargo: rustup's, with a default toolchain, unless Rust is already here
+  # (the general dev tools task may not have run)
+  command -v cargo >/dev/null || pkg_install rustup
+  if command -v rustup >/dev/null; then rustup default &>/dev/null || rustup default stable; fi
   (
     set -e
     upstream=hojjatabdollahi/snappea
@@ -1271,16 +1317,18 @@ task plasma_sddm plasma "Login screen: SDDM (takes over from greetd)"
 task_plasma_sddm() {
   # Install explicitly instead of relying on the ISO, and take over from greetd
   # if COSMIC or GNOME was set up before (only one display manager can own the VT).
-  sudo rm -f /etc/dinit.d/boot.d/greetd /etc/dinit.d/boot.d/cosmic-greeter-daemon /etc/dinit.d/boot.d/gdm
+  dm_fetch sddm sddm-dinit || return 2
   dm_remove greetd-dinit gdm-dinit
   pkg_install sddm sddm-dinit
   if [[ ! -f /etc/dinit.d/sddm ]]; then
-    echo "ERROR: sddm-dinit did not install; no display manager is set to start." >&2
+    echo "ERROR: sddm-dinit did not install." >&2
+    dm_restore sddm-dinit
     return 2
   fi
   # A boot.d link, not "dinitctl enable": that also starts SDDM right now, and
   # it takes the screen from the desktop this is running in, mid-run. The link
   # takes effect on reboot.
+  sudo rm -f /etc/dinit.d/boot.d/greetd /etc/dinit.d/boot.d/cosmic-greeter-daemon /etc/dinit.d/boot.d/gdm
   [[ -L /etc/dinit.d/boot.d/sddm ]] || sudo ln -sfn ../sddm /etc/dinit.d/boot.d/sddm
 }
 
@@ -1466,16 +1514,19 @@ task_gnome_esettingsd() {
 task gnome_greeter gnome "Login screen: GDM"
 task_gnome_greeter() {
   gnome_artix_repo || return 2
+  dm_fetch gdm gdm-dinit gdm-artix-support || return 2
   dm_remove sddm-dinit greetd-dinit
   # gdm-artix-support creates the gdm-greeter account GDM's login screen runs
   # as, sets up GDM's PAM stacks, and pulls in the session leader.
   pkg_install gdm gdm-dinit gdm-artix-support
   if [[ ! -f /etc/dinit.d/gdm || ! -x /usr/lib/gnome-session-init-worker ]] || ! id gdm-greeter &>/dev/null; then
-    echo "ERROR: gdm, gdm-dinit or gdm-artix-support did not install; leaving the current display manager alone." >&2
+    echo "ERROR: gdm, gdm-dinit or gdm-artix-support did not install." >&2
+    dm_restore gdm-dinit
     return 2
   fi
   if [[ $(pacman -Qi gnome-session-sysvinit 2>/dev/null | sed -n 's/^Conflicts With *: *//p') == *gdm* ]]; then
     echo "ERROR: gnome-session-sysvinit is galaxy's build, which conflicts with GDM; [gnome-artix] must be above [system] in /etc/pacman.conf." >&2
+    dm_restore gdm-dinit
     return 2
   fi
   gdm_at_boot
@@ -1483,13 +1534,15 @@ task_gnome_greeter() {
 
 task gnome_greeter_greetd gnome "Login screen: greetd + regreet in place of GDM (fallback)" off
 task_gnome_greeter_greetd() {
+  dm_fetch greetd greetd-dinit sway greetd-regreet || return 2
   dm_remove sddm-dinit gdm-dinit
   sudo rm -f /etc/dinit.d/boot.d/gdm
   # regreet needs a Wayland compositor to run in: a minimal sway that exits once
   # you've logged in. libseat gets the seat from elogind, so no seatd service.
   pkg_install greetd greetd-dinit sway greetd-regreet
   if [[ ! -f /etc/dinit.d/greetd ]] || ! command -v regreet &>/dev/null || ! command -v sway &>/dev/null; then
-    echo "ERROR: greetd-dinit, sway or regreet did not install; leaving the current display manager alone." >&2
+    echo "ERROR: greetd-dinit, sway or regreet did not install." >&2
+    dm_restore greetd-dinit
     return 2
   fi
   # regreet's log, and where it remembers the last user and session. Its

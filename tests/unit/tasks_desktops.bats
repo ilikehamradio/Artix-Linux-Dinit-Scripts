@@ -970,3 +970,58 @@ fake_ego() {
   grep -qx 'OnlyShowIn=KDE;' "$HOME/.config/autostart/zz-kwallet-pam-unlock.desktop"
   grep -q pam_kwallet_init "$HOME/.config/autostart/zz-kwallet-pam-unlock.desktop"
 }
+
+# --- A failed login screen switch puts the old one back ----------------------
+@test "gnome_greeter puts SDDM back when GDM's packages don't install" {
+  installed sddm sddm-dinit
+  touch /etc/dinit.d/sddm
+  ln -s ../sddm /etc/dinit.d/boot.d/sddm
+  FAKE_FAIL_PKG=gdm-artix-support
+  local rc=0
+  t task_gnome_greeter > "$BATS_TEST_TMPDIR/out" 2>&1 || rc=$?
+  [ "$rc" -eq 2 ]
+  have_pkg sddm-dinit
+  ! have_pkg gdm-dinit
+  [ "$(readlink /etc/dinit.d/boot.d/sddm)" = ../sddm ] && [ ! -L /etc/dinit.d/boot.d/gdm ]
+  grep -q 'put back the login screen' "$BATS_TEST_TMPDIR/out"
+}
+
+@test "plasma_sddm keeps greetd set to start when SDDM doesn't install" {
+  installed greetd greetd-dinit
+  touch /etc/dinit.d/greetd /etc/dinit.d/cosmic-greeter-daemon
+  ln -s ../greetd /etc/dinit.d/boot.d/greetd
+  ln -s ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
+  FAKE_FAIL_PKG=sddm-dinit
+  local rc=0
+  t task_plasma_sddm > "$BATS_TEST_TMPDIR/out" 2>&1 || rc=$?
+  [ "$rc" -eq 2 ]
+  have_pkg greetd-dinit
+  [ -L /etc/dinit.d/boot.d/greetd ] && [ -L /etc/dinit.d/boot.d/cosmic-greeter-daemon ] && [ ! -L /etc/dinit.d/boot.d/sddm ]
+}
+
+@test "cosmic_greeter says so plainly when the old login screen can't be put back either" {
+  installed sddm sddm-dinit
+  touch /etc/dinit.d/sddm
+  ln -s ../sddm /etc/dinit.d/boot.d/sddm
+  FAKE_FAIL_INSTALL=1
+  local rc=0
+  t task_cosmic_greeter > "$BATS_TEST_TMPDIR/out" 2>&1 || rc=$?
+  [ "$rc" -eq 2 ]
+  grep -q 'no login screen is set to start' "$BATS_TEST_TMPDIR/out"
+  grep -q 'sudo pacman -S sddm-dinit' "$BATS_TEST_TMPDIR/out"
+}
+
+@test "a login screen that can't be downloaded leaves the current one untouched" {
+  installed sddm sddm-dinit
+  touch /etc/dinit.d/sddm
+  ln -s ../sddm /etc/dinit.d/boot.d/sddm
+  FAKE_FAIL_FETCH=1
+  local task
+  for task in task_cosmic_greeter task_gnome_greeter task_gnome_greeter_greetd; do
+    run "$task"
+    [ "$status" -eq 2 ]
+    [[ $output == *"leaving the current login screen alone"* ]]
+  done
+  not_called "pacman -Rdd"
+  [ -L /etc/dinit.d/boot.d/sddm ]
+}

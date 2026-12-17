@@ -50,6 +50,8 @@ common_setup() {
   FAKE_FAIL_KEY=0
   FAKE_FAIL_REMOVE=0
   FAKE_FAIL_INSTALL=0
+  FAKE_FAIL_PKG=
+  FAKE_FAIL_FETCH=0
 }
 
 # Mark packages installed in the fake package database
@@ -109,8 +111,10 @@ pacman() {
       printf 'Name            : %s\nRequired By     : %s\nValidated By    : Signature\n' "$1" "${FAKE_REQBY[$1]:-None}" ;;
     -Si) [[ -n ${FAKE_REPO[$1]:-} ]] ;;
     -Qdtq|-Qo|-Qkk) return 1 ;;
+    -Sw) (( FAKE_FAIL_FETCH )) && return 1; return 0 ;;
     -S|-Syu|-U)
       (( FAKE_FAIL_INSTALL )) && return 1
+      [[ -n ${FAKE_FAIL_PKG:-} && " $* " == *" $FAKE_FAIL_PKG "* ]] && return 1
       for p; do [[ $p == -* ]] || FAKE_PKGS[$p]=1; done ;;
     -R*)
       (( FAKE_FAIL_REMOVE )) && return 1
