@@ -203,6 +203,12 @@ fake_greetd() {
   have_pkg plasma-desktop kwin dolphin kwallet-pam xdg-desktop-portal-kde partitionmanager powerdevil kio-gdrive
 }
 
+@test "plasma_session_bus shares one session bus between Plasma and user dinit" {
+  t task_plasma_session_bus
+  [ -f /etc/profile.d/dbus-user-bus.sh ] && [ -x /usr/local/lib/wait-session-bus ]
+  grep -q 'command = /usr/local/lib/wait-session-bus' "$HOME/.config/dinit.d/dbus"
+}
+
 @test "plasma_cosmic_leftovers clears COSMIC's files, keeping other PAM lines" {
   mkdir -p /etc/profile.d "$HOME/.config/cosmic" "$HOME/.config/xdg-desktop-portal" "$HOME/.config/gtk-4.0"
   touch /etc/dinit.d/cosmic-greeter-daemon /etc/profile.d/cosmic-session-log.sh
@@ -215,8 +221,9 @@ fake_greetd() {
   printf '[Default Applications]\ntext/plain=com.system76.CosmicEdit.desktop;\nimage/png=org.kde.gwenview.desktop;\n' \
     > "$HOME/.config/mimeapps.list"
   t task_plasma_cosmic_leftovers
-  [ ! -e /etc/dinit.d/cosmic-greeter-daemon ] && [ ! -e /etc/profile.d/dbus-user-bus.sh ]
-  [ ! -e /usr/local/lib/wait-session-bus ] && [ ! -e "$HOME/.config/dinit.d/dbus" ]
+  [ ! -e /etc/dinit.d/cosmic-greeter-daemon ]
+  # The shared session bus stays: Plasma and PipeWire use it too
+  [ -f /etc/profile.d/dbus-user-bus.sh ] && [ -x /usr/local/lib/wait-session-bus ] && [ -f "$HOME/.config/dinit.d/dbus" ]
   [ ! -L /usr/libexec/polkit-agent-helper-1 ]
   [ "$(cat /etc/pam.d/greetd)" = "auth include system-login" ]
   [ ! -e "$HOME/.config/cosmic" ] && [ ! -e "$HOME/.config/xdg-desktop-portal" ] && [ ! -e "$HOME/.config/gtk-4.0/gtk.css" ]

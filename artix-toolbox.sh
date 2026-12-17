@@ -359,15 +359,6 @@ EOF
   return 0
 }
 
-# Undo dbus_user_bus (Plasma starts its own session bus): dinit's own user bus
-# service comes back at the next login.
-dbus_user_bus_remove() {
-  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/dinit.d"
-  sudo rm -f /etc/profile.d/dbus-user-bus.sh /usr/local/lib/wait-session-bus
-  grep -qs 'Artix Linux Toolbox' "$cfg/dbus" && rm -f "$cfg/dbus"
-  return 0
-}
-
 # A keyring made before the PAM fix (e.g. "Default_Keyring") won't be unlocked
 # by PAM. Rename it to "login" and give it your login password in Seahorse.
 keyring_name_note() {
@@ -1187,6 +1178,17 @@ task_plasma_apps() {
   pkg_install partitionmanager powerdevil print-manager kio-gdrive kaccounts-integration kaccounts-providers
 }
 
+task plasma_session_bus plasma "One session bus for Plasma and PipeWire (sound, volume widget)"
+task_plasma_session_bus() {
+  # Without it Plasma starts a private bus (plasma-dbus-run-session-if-needed),
+  # and pipewire and wireplumber, started by user dinit, get none: they start
+  # late, without portals, media keys or realtime scheduling, and the volume
+  # widget can lose them ("Connection to the Sound Service Lost"). SDDM's
+  # session script runs a login shell, so the profile.d hook starts the bus in
+  # the login session and Plasma uses it.
+  dbus_user_bus
+}
+
 task plasma_cosmic_leftovers plasma "Remove COSMIC leftovers (config, SnapPea, Network+ shim)"
 task_plasma_cosmic_leftovers() {
   # Undoes the COSMIC setup's files. Each step only acts on what's there, so
@@ -1196,9 +1198,6 @@ task_plasma_cosmic_leftovers() {
     defer "you're logged into COSMIC; its leftovers are removed from inside Plasma"; return
   fi
   local pam
-  # COSMIC and GNOME's session bus hook: Plasma starts its own
-  dbus_user_bus_remove
-
   # pam_gnome_keyring lines added for greetd's login service. KWallet unlocks
   # through kwallet-pam under SDDM instead.
   for pam in /etc/pam.d/login /etc/pam.d/greetd; do

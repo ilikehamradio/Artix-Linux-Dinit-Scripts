@@ -225,16 +225,6 @@ password   optional     pam_gnome_keyring.so'
   [ "$out" = none ]
 }
 
-@test "dbus_user_bus_remove undoes it, keeping a dinit dbus service it didn't write" {
-  t dbus_user_bus
-  t dbus_user_bus_remove
-  [ ! -e /etc/profile.d/dbus-user-bus.sh ] && [ ! -e /usr/local/lib/wait-session-bus ]
-  [ ! -e "$HOME/.config/dinit.d/dbus" ]
-  echo 'type = process' > "$HOME/.config/dinit.d/dbus"
-  t dbus_user_bus_remove
-  [ -f "$HOME/.config/dinit.d/dbus" ]
-}
-
 @test "keyring_name_note only speaks up for a keyring not named login" {
   mkdir -p "$HOME/.local/share/keyrings"
   t keyring_name_note
