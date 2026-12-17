@@ -375,6 +375,15 @@ fake_greetd() {
   called "xdg-mime default org.kde.okular.desktop application/pdf"
 }
 
+@test "plasma_defaults: a switch takes PDFs from Evince (still installed), keeps your own app" {
+  touch /usr/share/applications/org.kde.{okular,kate}.desktop /usr/share/applications/{org.gnome.Evince,mine}.desktop
+  printf '[Default Applications]\napplication/pdf=org.gnome.Evince.desktop\ntext/plain=mine.desktop\n' > "$HOME/.config/mimeapps.list"
+  t task_plasma_defaults
+  called "xdg-mime default org.kde.okular.desktop application/pdf"
+  not_called "xdg-mime default org.kde.kate.desktop text/plain"
+  grep -q GTK_USE_PORTAL=1 "$HOME/.config/plasma-workspace/env/gtk-portal.sh"
+}
+
 @test "plasma_defaults: browser set for KDE, panel pins it, Firefox and Discover launchers go" {
   touch /usr/share/applications/brave-origin.desktop
   mkdir -p "$HOME/.local/share/applications"

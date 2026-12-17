@@ -106,7 +106,7 @@ setup() { common_setup; }
 
 @test "mime_default replaces a default pointing at an app that's gone" {
   touch /usr/share/applications/app.desktop
-  FAKE_MIME_DEFAULT=org.kde.kate.desktop
+  printf '[Default Applications]\ntext/plain=gone.desktop\n' > "$HOME/.config/mimeapps.list"
   t mime_default app.desktop text/plain
   called "xdg-mime default app.desktop text/plain"
 }
@@ -342,4 +342,35 @@ password   optional     pam_gnome_keyring.so'
   run note "hello there"
   [ "$output" = "NOTE: hello there" ]
   grep -q "hello there" "$NOTES_FILE"
+}
+
+@test "mime_default keeps the default the desktop being set up ships" {
+  touch /usr/share/applications/app.desktop /usr/share/applications/shipped.desktop
+  printf '[Default Applications]\ntext/plain=nothere.desktop;shipped.desktop\n' > /usr/share/applications/tbxtest-mimeapps.list
+  MIME_DESKTOP=tbxtest t mime_default app.desktop text/plain text/x-log
+  rm -f /usr/share/applications/tbxtest-mimeapps.list
+  not_called "xdg-mime default app.desktop text/plain"
+  called "xdg-mime default app.desktop text/x-log"
+}
+
+@test "mime_fresh: a switch drops other desktops' and removed apps, keeps the rest" {
+  touch /usr/share/applications/{org.gnome.Evince,mine}.desktop
+  printf '%s\n' '[Default Applications]' 'application/pdf=org.gnome.Evince.desktop' \
+    'application/gzip=gone.desktop' 'text/html=mine.desktop' \
+    '[Added Associations]' 'text/plain=org.kde.kate.desktop;mine.desktop;' > "$HOME/.config/mimeapps.list"
+  t mime_fresh plasma
+  ! grep -qE 'Evince|gone|kate' "$HOME/.config/mimeapps.list"
+  grep -qx 'text/html=mine.desktop' "$HOME/.config/mimeapps.list"
+  grep -qx 'text/plain=mine.desktop;' "$HOME/.config/mimeapps.list"
+  grep -q Evince "$HOME/.config/mimeapps.list.before-plasma"
+}
+
+@test "mime_fresh leaves your picks alone on a later run for the same desktop" {
+  touch /usr/share/applications/org.gnome.Evince.desktop
+  t mime_fresh plasma
+  printf '[Default Applications]\napplication/pdf=org.gnome.Evince.desktop\n' > "$HOME/.config/mimeapps.list"
+  t mime_fresh plasma
+  grep -q Evince "$HOME/.config/mimeapps.list"
+  t mime_fresh gnome
+  ! grep -q Evince "$HOME/.config/mimeapps.list"
 }

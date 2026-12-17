@@ -178,21 +178,73 @@ desktop_exists() {
   return 1
 }
 
+# Apps that come with a desktop. A default naming one was that desktop's
+# choice, so it goes when you switch to another desktop.
+DESKTOP_APPS_RE='^(org\.kde\.|org\.gnome\.|com\.system76\.Cosmic)'
+
+# mime_fresh NAME : start NAME's default apps as a fresh install would. The
+# first time the toolbox sets defaults for a desktop other than the last one,
+# every entry in your mimeapps.list naming a desktop's own app, or an app that
+# isn't installed, is dropped (the old file is kept beside it). The new
+# desktop's shipped list then decides, and mime_default fills what it leaves
+# open. Later runs for the same desktop touch nothing: what you pick stays.
+# Defaults for other apps (browser, GIMP, ...) are kept across a switch.
+mime_fresh() {
+  local name=$1 state=${XDG_STATE_HOME:-$HOME/.local/state}/artix-toolbox
+  local list=${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list line app keep out= apps
+  [[ $(cat "$state/default-apps" 2>/dev/null) == "$name" ]] && return 0
+  if [[ -f $list ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line == *=* && $line != \#* ]]; then
+        keep=
+        IFS=';' read -ra apps <<< "${line#*=}"
+        for app in "${apps[@]}"; do
+          [[ -n $app && ! $app =~ $DESKTOP_APPS_RE ]] && desktop_exists "$app" && keep+="$app;"
+        done
+        [[ -n $keep ]] || continue
+        [[ $line == *\; ]] || keep=${keep%;}
+        line="${line%%=*}=$keep"
+      fi
+      out+=$line$'\n'
+    done < "$list"
+    if [[ $out != "$(cat "$list")"$'\n' ]]; then
+      cp -p "$list" "$list.before-$name"
+      printf '%s' "$out" > "$list"
+      echo "default apps reset for $name (old list: $list.before-$name)"
+    fi
+  fi
+  mkdir -p "$state"
+  echo "$name" > "$state/default-apps"
+}
+
+# mime_current TYPE : the installed app explicitly set as TYPE's default, by
+# you or by the list the desktop being set up ships (MIME_DESKTOP: kde, gnome,
+# cosmic). Read from the files, not asked of xdg-mime: that answers for the
+# desktop you're logged into, and guesses when nothing is set.
+mime_current() {
+  local cfg=${XDG_CONFIG_HOME:-$HOME/.config} d=${MIME_DESKTOP:-} f app apps
+  for f in ${d:+"$cfg/$d-mimeapps.list"} "$cfg/mimeapps.list" \
+           ${d:+"/etc/xdg/$d-mimeapps.list"} /etc/xdg/mimeapps.list \
+           ${d:+"/usr/share/applications/$d-mimeapps.list"} /usr/share/applications/mimeapps.list; do
+    [[ -f $f ]] || continue
+    IFS=';' read -ra apps <<< "$(awk -F= -v t="$1" \
+      '/^\[/ { d = ($0 == "[Default Applications]") } d && $1 == t { print $2; exit }' "$f")"
+    for app in "${apps[@]}"; do
+      [[ -n $app ]] && desktop_exists "$app" && { echo "$app"; return 0; }
+    done
+  done
+  return 1
+}
+
 # mime_default APP TYPE... : set APP as the default for each type that has no
 # default yet, or whose default points at an app that isn't installed any more.
-# A default you picked for an installed app is kept.
+# A default you picked, or that the desktop ships, for an installed app is kept.
 mime_default() {
-  local app=$1 type cur
+  local app=$1 type
   shift
   desktop_exists "$app" || return 0
   for type; do
-    # Your own mimeapps.list entry wins; xdg-mime query silently skips a dead one
-    cur=$(awk -F= -v t="$type" '/^\[/ { d = ($0 == "[Default Applications]") } d && $1 == t { print $2; exit }' \
-      "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" 2>/dev/null) || true
-    [[ -n $cur ]] || cur=$(xdg-mime query default "$type" 2>/dev/null)
-    cur=${cur%%;*}
-    [[ -n $cur ]] && desktop_exists "$cur" && continue
-    xdg-mime default "$app" "$type"
+    mime_current "$type" >/dev/null || xdg-mime default "$app" "$type"
   done
   return 0
 }
@@ -2142,20 +2194,31 @@ EOF
 
 task plasma_defaults plasma "Default apps: Dolphin, Gwenview, Okular, Ark, Kate, your browser"
 task_plasma_defaults() {
-  # mime_default only replaces defaults with no working app
+  # A switch from another desktop starts from KDE's own defaults; after that
+  # mime_default only fills types with no working default
+  local MIME_DESKTOP=kde
+  mime_fresh plasma
   mime_default org.kde.dolphin.desktop inode/directory inode/mount-point
   mime_default org.kde.gwenview.desktop image/jpeg image/jpg image/pjpeg image/png image/gif image/bmp \
     image/x-bmp image/webp image/tiff image/svg+xml image/svg+xml-compressed image/avif image/heic \
     image/heif image/x-icon image/vnd.microsoft.icon image/jxl image/x-portable-pixmap \
     image/x-portable-graymap image/x-portable-bitmap
-  mime_default org.kde.okular.desktop application/pdf application/postscript image/vnd.djvu \
-    application/x-cbz application/x-cbr application/epub+zip
+  mime_default org.kde.okular.desktop $PDF_TYPES
   mime_default org.kde.ark.desktop application/zip application/x-zip-compressed application/x-tar \
     application/x-compressed-tar application/x-bzip-compressed-tar application/x-xz-compressed-tar \
-    application/zstd application/x-zstd-compressed-tar application/x-7z-compressed application/vnd.rar
+    application/zstd application/x-zstd-compressed-tar application/x-7z-compressed application/vnd.rar \
+    application/x-rar application/x-rar-compressed application/gzip application/x-gzip \
+    application/x-bzip2 application/x-xz
   mime_default org.kde.kate.desktop text/plain application/x-zerosize text/markdown text/x-log text/xml \
     text/x-csrc text/x-chdr text/x-python text/x-shellscript application/x-shellscript application/json \
     text/css application/x-yaml application/toml
+  # GTK apps (Electron ones too) open Plasma's file picker through the portal
+  # instead of GTK's own. Read at login.
+  put_file ~/.config/plasma-workspace/env/gtk-portal.sh <<'EOF' || true
+# GTK apps use Plasma's file picker (through the portal) instead of GTK's own
+export GTK_USE_PORTAL=1
+export GDK_DEBUG=portals
+EOF
   plasma_browser
 }
 
@@ -2512,7 +2575,10 @@ task_gnome_look() {
 task cosmic_defaults cosmic "Default apps: COSMIC Files/Viewer/Edit, Evince, LibreOffice, VLC"
 task_cosmic_defaults() {
   # Runs after the KDE/GNOME removal so defaults left pointing at removed apps
-  # get replaced in the same run. Anything you picked yourself is kept.
+  # get replaced in the same run. A switch from another desktop starts fresh;
+  # after that anything you picked yourself is kept.
+  local MIME_DESKTOP=cosmic
+  mime_fresh cosmic
   mime_default com.system76.CosmicViewer.desktop $IMAGE_TYPES
   mime_default org.gnome.Evince.desktop $PDF_TYPES
   mime_default com.system76.CosmicEdit.desktop $TEXT_TYPES
@@ -2522,6 +2588,8 @@ task_cosmic_defaults() {
 
 task gnome_defaults gnome "Default apps: Files, Loupe, Papers, Text Editor, LibreOffice, VLC"
 task_gnome_defaults() {
+  local MIME_DESKTOP=gnome
+  mime_fresh gnome
   mime_default org.gnome.Loupe.desktop $IMAGE_TYPES
   mime_default org.gnome.Papers.desktop $PDF_TYPES
   mime_default org.gnome.TextEditor.desktop $TEXT_TYPES
