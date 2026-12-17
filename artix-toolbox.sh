@@ -1935,6 +1935,77 @@ task_plasma_previews() {
   return 0
 }
 
+task plasma_print_key plasma "Print key: select a region and copy it, no Spectacle window"
+task_plasma_print_key() {
+  # Print normally starts Spectacle in its GUI mode, which opens the viewer
+  # window after Ctrl+C even with "Quit after saving or copying" on (KDE bugs
+  # 528519 and 507177). Background mode (-b) never makes that window: select a
+  # region, Enter or Ctrl+C copies it, Ctrl+S saves it, and Spectacle exits.
+  # Meta+Shift+S still opens Spectacle normally. StartupNotify=false drops the
+  # bouncing launch cursor.
+  local app=net.local.spectacle-region-clipboard.desktop
+  mkdir -p ~/.local/share/applications
+  put_file ~/.local/share/applications/$app <<'EOF' || true
+[Desktop Entry]
+Type=Application
+Name=Screenshot: region to clipboard
+Comment=Select a region and copy it, without opening Spectacle's window
+Icon=spectacle
+Exec=/usr/bin/spectacle -b -c -r
+NoDisplay=true
+StartupNotify=false
+X-KDE-GlobalAccel-CommandShortcut=true
+EOF
+  kbuildsycoca6 >/dev/null 2>&1 || true
+  if qdbus6 org.kde.kglobalaccel /kglobalaccel >/dev/null 2>&1; then
+    # Plasma is running: it owns kglobalshortcutsrc and would write over an
+    # edit, so change the shortcuts through it
+    pkg_install python-dbus
+    kglobalaccel_print "$app"
+  else
+    # Read at the next Plasma login. Spectacle's own launcher keeps Meta+Shift+S.
+    kwriteconfig6 --file kglobalshortcutsrc --group services --group "$app" --key _launch Print
+    kwriteconfig6 --file kglobalshortcutsrc --group services --group org.kde.spectacle.desktop --key _launch Meta+Shift+S
+  fi
+}
+
+# Move Print from "Launch Spectacle" to the .desktop launcher $1, in the running
+# Plasma's global shortcuts. doRegister makes kglobalaccel load the launcher,
+# which brings its own _launch shortcut and adds a second, inactive one;
+# SetPresent makes the one that gets Print active, or the key does nothing.
+kglobalaccel_print() {
+  python3 -I - "$1" <<'PY'
+import sys
+import dbus
+
+PRINT, SET_PRESENT, NO_AUTOLOADING = 0x01000009, 0x2, 0x4
+ga = dbus.Interface(dbus.SessionBus().get_object("org.kde.kglobalaccel", "/kglobalaccel"),
+                    "org.kde.KGlobalAccel")
+
+def seq(key):
+    return dbus.Struct([dbus.Array([dbus.Int32(key), 0, 0, 0], signature="i")])
+
+def first_keys(action):
+    return [int(s[0][0]) for s in ga.shortcutKeys(action) if len(s[0]) and int(s[0][0])]
+
+app = sys.argv[1]
+launcher = [app, "_launch", "Screenshot: region to clipboard", "Screenshot: region to clipboard"]
+spectacle = ["org.kde.spectacle.desktop", "_launch", "Spectacle", "Launch Spectacle"]
+
+if PRINT in first_keys(spectacle):
+    rest = [k for k in first_keys(spectacle) if k != PRINT]
+    ga.setShortcutKeys(spectacle, dbus.Array([seq(k) for k in rest], signature="(ai)"), dbus.UInt32(NO_AUTOLOADING))
+owners = [str(i[2]) for i in ga.globalShortcutsByKey(seq(PRINT), dbus.Struct([dbus.Int32(0)]))]
+if owners != [app]:
+    ga.doRegister(launcher)
+    ga.setShortcutKeys(launcher, dbus.Array([seq(PRINT)], signature="(ai)"),
+                       dbus.UInt32(SET_PRESENT | NO_AUTOLOADING))
+owners = [str(i[2]) for i in ga.globalShortcutsByKey(seq(PRINT), dbus.Struct([dbus.Int32(0)]))]
+if app not in owners:
+    sys.exit("Print key: kglobalaccel did not take the new shortcut")
+PY
+}
+
 task plasma_dolphin plasma "Dolphin: 'Delete' and 'Shred (secure delete)' menu items"
 task_plasma_dolphin() {
   # "Delete" (skip trash) in the right-click menu

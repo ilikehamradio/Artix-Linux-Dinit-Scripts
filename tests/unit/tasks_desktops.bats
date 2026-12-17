@@ -308,6 +308,25 @@ fake_greetd() {
   not_called "kwriteconfig6"
 }
 
+@test "plasma_print_key: launcher file, and Print moved through the running Plasma" {
+  kglobalaccel_print() { log_call "kglobalaccel_print $*"; }
+  t task_plasma_print_key
+  f="$HOME/.local/share/applications/net.local.spectacle-region-clipboard.desktop"
+  grep -qx 'Exec=/usr/bin/spectacle -b -c -r' "$f"
+  grep -qx 'StartupNotify=false' "$f"
+  called "kglobalaccel_print net.local.spectacle-region-clipboard.desktop"
+  not_called "kwriteconfig6 --file kglobalshortcutsrc"
+}
+
+@test "plasma_print_key writes the shortcuts for the next login without Plasma running" {
+  qdbus6() { log_call "qdbus6 $*"; return 1; }
+  kglobalaccel_print() { log_call "kglobalaccel_print $*"; }
+  t task_plasma_print_key
+  called "kwriteconfig6 --file kglobalshortcutsrc --group services --group net.local.spectacle-region-clipboard.desktop --key _launch Print"
+  called "kwriteconfig6 --file kglobalshortcutsrc --group services --group org.kde.spectacle.desktop --key _launch Meta+Shift+S"
+  not_called "kglobalaccel_print"
+}
+
 @test "plasma_previews uses kwriteconfig6" {
   t task_plasma_previews
   called "kwriteconfig6 --file kdeglobals --group PreviewSettings --key SkipRemovableDevices true"
