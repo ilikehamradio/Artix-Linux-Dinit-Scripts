@@ -1,8 +1,9 @@
 # Artix Linux Toolbox
 
-One program to set up an Artix Linux (dinit) install. It replaces the old
-`ArtixCosmicDinitScripts.sh`, `ArtixPlasmaDinitScripts.sh` and
-`ArtixGnomeDinitScripts.sh`.
+One program to set up an Artix Linux (dinit) install: move between the COSMIC,
+KDE Plasma and GNOME desktops, and pick from a pile of general tweaks, fixes
+and apps. It replaces the old `ArtixCosmicDinitScripts.sh`,
+`ArtixPlasmaDinitScripts.sh` and `ArtixGnomeDinitScripts.sh`.
 
 ```
 ./artix-toolbox.sh
@@ -11,24 +12,59 @@ One program to set up an Artix Linux (dinit) install. It replaces the old
 Old-school terminal menus (whiptail, or dialog):
 
 - **Desktop migration**: move to COSMIC, KDE Plasma or GNOME. Every tweak for
-  that desktop is listed and ticked; untick what you don't want. Removing the
-  old desktops waits until you've rebooted into the new one; run the toolbox
-  again from there.
+  that desktop is listed and ticked; untick what you don't want. The move
+  removes the other desktops entirely (packages, login screen, config, caches),
+  but not while you're still logged into one of them: that part is queued, and
+  the first time you log into the new desktop a terminal opens on its own and
+  finishes the job.
 - **General setup**: one entry per piece of the old scripts (system update,
-  UFW, basic VM support, Quickemu, VirtualBox, Num Lock at startup, printing,
-  paru, Flatpak apps, Ollama, Starship, ...), all ticked by default.
+  UFW, time sync, basic VM support, Quickemu, VirtualBox, Num Lock at startup,
+  printing, paru, Flatpak apps, Ollama, Starship, ...), all ticked by default.
+  That includes the Haul app store (pacman, AUR, Flatpak, AppImage), which is
+  offered whichever desktop you pick.
+- **GNOME extensions**: when GNOME is the desktop, pick which of the popular
+  extensions get installed.
 
-Run it as your normal user; it asks for your sudo password when needed. Every
-task is safe to run again. Each run is logged to `~/.local/state/artix-toolbox/`.
+What each desktop gets, roughly:
+
+- **COSMIC**: greetd + cosmic-greeter login screen, keyring unlock at login,
+  SnapPea screenshots, the Network+ applet, launcher and dock fixes.
+- **KDE Plasma**: SDDM, the everyday KDE apps (no Discover), Gmail and Google
+  Calendar notifications (Akonadi, KMail, Merkuro), a shared session bus so
+  sound works, and Dolphin, KWin, Print key and lock screen fixes.
+- **GNOME**: Artix dropped GNOME support at 49, so it runs through
+  `gnome-session-sysvinit` with a greetd + regreet login screen instead of GDM,
+  plus settings panel fixes and extensions.
+
+Run it as your normal user, not root or with sudo; it asks for your sudo
+password when needed. Every task is safe to run again: what's already done is
+left alone. Each run is logged to `~/.local/state/artix-toolbox/`. It refuses
+to run on anything that isn't Artix unless you pass `--force`.
 
 Without the menus:
 
 ```
 ./artix-toolbox.sh --list                              # every task id
 ./artix-toolbox.sh --desktop gnome --yes               # migrate + general, no questions
+./artix-toolbox.sh --desktop plasma --no-general --yes # just the desktop's tasks
 ./artix-toolbox.sh --only quickemu,kvm,numlock --yes   # just these
 ./artix-toolbox.sh --desktop cosmic --skip ollama --dry-run
+./artix-toolbox.sh --desktop gnome --extensions appindicator,caffeine,vitals --yes
 ```
+
+`--help` has the full list of options.
+
+## Other scripts
+
+Standalone, not part of the toolbox:
+
+- `aur-atomic-arch-audit.sh`: audits a machine for the June 2026 "Atomic Arch"
+  AUR supply-chain attack.
+- `fixkdewalletannoyance.sh`: stops KWallet's focus-stealing password prompts
+  on Plasma.
+- `fix-cursor-classic-ide.sh`: makes Cursor open as the classic IDE with a
+  clean empty session.
+- `setup-npu-artix.sh`: enables the AMD NPU (Hawk Point) on Artix + dinit.
 
 ## Tests
 
@@ -41,10 +77,10 @@ Unofficial: not affiliated with the Artix Linux project.
 
 ## Background
 
-Figured I'd best update this since I've been modifying it just about every week.
+This started off as a list of running tweaks I made to my Artix install to try to make it a little more out-of-the-box friendly like EndeavourOS (shout out to those wonderful folks at that project).
 
-This is just master script I run with each fresh Artix/dinit install to get shit setup how I like it and also to install my favorite applications. As indicated prior, I am constantly improving the script for one reason or another. For example, the latest Artix Plasma Dinit ISO apparently didn't come with any sort of NTP and as a result, the captchas wouldn't work nor would the MFA via Bitwarden. Minor annoyance, but easily fixed. Also, recently Artix shifted to xlibre as default over xorg. There for a week or so, xlibre was broken and compeltely fucked SDDM so I added code to replace xlibre with xorg as a work around. And then a week later on a fresh ISO, it was fixed. This is how it goes and best I can do is react when I see something.
+I switched entirely due to systemd. Once the politicians started pushing age attestation / verification and systemd decided to just... roll over and take it (big dust up over adding a variable or two and others trying to get them removed), that was it for me. Kinda opened my eyes to how bloated it is and suddenly I understood the hatred for systemd.
 
-Anyway, use at your own risk. I'm just doing this mostly out of self interest but also I like to kinda pay it forward and help out others as I can. With the world we live in under the survalience state and distros bending the knee to politicans who are too retarded to tell their ass from a hole in the ground at best or bought & paid for at worst, I very much expect more interest into the software that fights against this. For example, systemd was shit from the start but when some moron added in the entry for age attestation and the morons that head systemd refused the pull requests to strip that fuckery out, that was it for me and I jumped on the anti-systemd train. As such, my distro choices became limited. Artix with dinit was a Godsend. Anyway, I made / update this script so people have some easy-ish means of tweaking their Artix / dinit systems to be as smooth out the gate as EndeavourOS is.
+Anyway, this is just my way of trying to pay it forward. 
 
-Again, use at your own risk. To that end, you may want to run the commands one at a time for safe measure.
+Again, use at your own risk. To that end, you may want to look at `--dry-run` first, or run one task at a time with `--only`, for safe measure.
