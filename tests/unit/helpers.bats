@@ -180,6 +180,40 @@ setup() { common_setup; }
   [ ! -L /etc/dinit.d/boot.d/dinit-user-spawn ]
 }
 
+@test "gdm_at_boot links gdm and drops the other display managers" {
+  touch /etc/dinit.d/gdm
+  ln -s ../sddm /etc/dinit.d/boot.d/sddm
+  ln -s ../greetd /etc/dinit.d/boot.d/greetd
+  ln -s ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
+  t gdm_at_boot
+  [ "$(readlink /etc/dinit.d/boot.d/gdm)" = ../gdm ]
+  [ ! -L /etc/dinit.d/boot.d/sddm ] && [ ! -L /etc/dinit.d/boot.d/greetd ] && [ ! -L /etc/dinit.d/boot.d/cosmic-greeter-daemon ]
+}
+
+@test "gnome_artix_repo puts the repo above [system], once, and upgrades with it" {
+  t gnome_artix_repo
+  [ "$(grep -n '^\[' /etc/pacman.conf | sed -n 2p)" = "$(grep -n '^\[gnome-artix\]' /etc/pacman.conf)" ]
+  (( $(grep -n '^\[gnome-artix\]' /etc/pacman.conf | cut -d: -f1) < $(grep -n '^\[system\]' /etc/pacman.conf | cut -d: -f1) ))
+  grep -qx "Server = $GNOME_ARTIX_SERVER" /etc/pacman.conf
+  grep -qx 'SigLevel = Optional TrustAll' /etc/pacman.conf
+  called "pacman -Syu --noconfirm"
+  t gnome_artix_repo
+  [ "$(grep -c '^\[gnome-artix\]' /etc/pacman.conf)" -eq 1 ]
+  [ "$(grep -c '^\[system\]' /etc/pacman.conf)" -eq 1 ]
+}
+
+@test "gnome_artix_repo refuses a pacman.conf with no [system] repo" {
+  printf '[options]\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n' > /etc/pacman.conf
+  run gnome_artix_repo
+  [ "$status" -eq 2 ]
+  ! grep -q gnome-artix /etc/pacman.conf
+}
+
+@test "the session bus hook stands down under GDM" {
+  dbus_user_bus >/dev/null
+  grep -q '^if \[ -z "\$GDMSESSION" \] && ' /etc/profile.d/dbus-user-bus.sh
+}
+
 @test "greetd_pam_keyring adds pam_gnome_keyring after the last auth/session/password lines, once" {
   mkdir -p /etc/greetd
   printf '[default_session]\ncommand = "x"\n' > /etc/greetd/config.toml

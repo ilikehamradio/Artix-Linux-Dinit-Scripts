@@ -400,13 +400,13 @@ fake_greetd() {
 }
 
 # --- GNOME -------------------------------------------------------------------
-@test "gnome_desktop leaves out GDM and friends, and is fatal if the session didn't install" {
+@test "gnome_desktop adds the repo, leaves GDM to the login screen task, and is fatal if the session didn't install" {
   FAKE_GROUP[gnome]="gnome-shell nautilus gdm gnome-remote-desktop gnome-software epiphany gnome-tour"
   installed gdm gdm-dinit
   run task_gnome_desktop
   [ "$status" -eq 2 ]
-  called "pacman -Rdd --noconfirm gdm-dinit"
-  called "pacman -Rdd --noconfirm gdm"
+  grep -q '^\[gnome-artix\]' /etc/pacman.conf
+  ! grep -q "pacman -Rdd" "$STUB_LOG"
   grep "pacman -S --needed" "$STUB_LOG" | grep -q gnome-session-sysvinit
   ! grep "pacman -S --needed" "$STUB_LOG" | grep -qE ' (gdm|gnome-remote-desktop|gnome-software|epiphany|gnome-tour)( |$)'
 }
@@ -446,14 +446,14 @@ fake_greetd() {
   [ "$status" -eq 2 ]
 }
 
-@test "gnome_greeter sets up regreet in sway on VT 7 without a PAM service line" {
+@test "gnome_greeter_greetd sets up regreet in sway on VT 7 without a PAM service line" {
   fake_greetd
   stub_cmd regreet
   stub_cmd sway
   installed sddm-dinit gdm-dinit
   ln -s ../sddm /etc/dinit.d/boot.d/sddm
   ln -s ../gdm /etc/dinit.d/boot.d/gdm
-  t task_gnome_greeter
+  t task_gnome_greeter_greetd
   called "pacman -Rdd --noconfirm sddm-dinit"
   called "pacman -Rdd --noconfirm gdm-dinit"
   grep -qx 'vt = 7' /etc/greetd/config.toml
@@ -466,16 +466,16 @@ fake_greetd() {
   [ -L /etc/dinit.d/boot.d/greetd ] && [ ! -L /etc/dinit.d/boot.d/sddm ] && [ ! -L /etc/dinit.d/boot.d/gdm ]
 }
 
-@test "gnome_greeter replaces an old tuigreet config, and leaves its own alone" {
+@test "gnome_greeter_greetd replaces an old tuigreet config, and leaves its own alone" {
   fake_greetd
   stub_cmd regreet
   stub_cmd sway
   printf '[default_session]\ncommand = "tuigreet --time"\n' > /etc/greetd/config.toml
-  t task_gnome_greeter
+  t task_gnome_greeter_greetd
   grep -q 'sway --config /etc/greetd/sway-config' /etc/greetd/config.toml
   grep -q tuigreet /etc/greetd/config.toml.bak
   printf '\n# mine\n' | tee -a /etc/greetd/config.toml >/dev/null
-  t task_gnome_greeter
+  t task_gnome_greeter_greetd
   grep -qx '# mine' /etc/greetd/config.toml
 }
 
@@ -827,6 +827,49 @@ fake_ego() {
   EXT_SELECTED=([caffeine]=1)
   run t task_gnome_extensions
   [ "$status" -eq 1 ]
+}
+
+@test "gnome_greeter installs GDM with gdm-artix-support and starts it at boot" {
+  installed sddm-dinit
+  ln -s ../sddm /etc/dinit.d/boot.d/sddm
+  touch /etc/dinit.d/gdm /usr/lib/gnome-session-init-worker
+  chmod +x /usr/lib/gnome-session-init-worker
+  id() { [[ $1 == gdm-greeter ]]; }
+  t task_gnome_greeter
+  grep -q '^\[gnome-artix\]' /etc/pacman.conf
+  called "pacman -Rdd --noconfirm sddm-dinit"
+  have_pkg gdm gdm-dinit gdm-artix-support
+  [ "$(readlink /etc/dinit.d/boot.d/gdm)" = ../gdm ] && [ ! -L /etc/dinit.d/boot.d/sddm ]
+}
+
+@test "gnome_greeter is fatal, and keeps the current login screen, when the greeter account is missing" {
+  ln -s ../sddm /etc/dinit.d/boot.d/sddm
+  touch /etc/dinit.d/gdm /usr/lib/gnome-session-init-worker
+  chmod +x /usr/lib/gnome-session-init-worker
+  id() { return 1; }
+  run task_gnome_greeter
+  [ "$status" -eq 2 ]
+  [ -L /etc/dinit.d/boot.d/sddm ] && [ ! -L /etc/dinit.d/boot.d/gdm ]
+}
+
+@test "gnome_greeter_greetd is off unless picked, and swaps GDM for greetd + regreet" {
+  [ "${TASK_DEFAULT[gnome_greeter_greetd]}" = off ]
+  installed gdm-dinit
+  ln -s ../gdm /etc/dinit.d/boot.d/gdm
+  touch /etc/dinit.d/greetd
+  stub_cmd regreet; stub_cmd sway
+  t task_gnome_greeter_greetd
+  called "pacman -Rdd --noconfirm gdm-dinit"
+  [ "$(readlink /etc/dinit.d/boot.d/greetd)" = ../greetd ] && [ ! -L /etc/dinit.d/boot.d/gdm ]
+}
+
+@test "removing GNOME drops gdm-artix-support and the gnome-artix repo" {
+  t gnome_artix_repo
+  installed gnome-shell gdm gdm-dinit gdm-artix-support gnome-session-sysvinit
+  t remove_gnome
+  ! have_pkg gdm-artix-support
+  ! grep -q gnome-artix /etc/pacman.conf
+  grep -q '^\[system\]' /etc/pacman.conf
 }
 
 @test "removing GNOME takes its extensions and Extension Manager" {

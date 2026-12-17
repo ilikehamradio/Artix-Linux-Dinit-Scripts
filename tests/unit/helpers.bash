@@ -7,7 +7,7 @@
 TOOLBOX=${TOOLBOX:-/src/artix-toolbox.sh}
 
 # Paths tasks write outside $HOME; cleared before every test
-TOUCHED=(/etc/dinit.d /etc/dbus-1/session.d /etc/greetd /etc/pam.d/greetd /etc/pam.d/greetd.bak /etc/pam.d/kde /etc/profile.d/dbus-user-bus.sh
+TOUCHED=(/etc/dinit.d /etc/pacman.conf /etc/dbus-1/session.d /etc/greetd /etc/pam.d/greetd /etc/pam.d/greetd.bak /etc/pam.d/kde /etc/profile.d/dbus-user-bus.sh
   /etc/profile.d/cosmic-session-log.sh /etc/sddm.conf.d /etc/paru.conf /etc/cups /etc/modules-load.d
   /usr/local/lib/backlight-state /usr/local/lib/numlock-on /usr/local/lib/wait-session-bus /usr/local/bin/arch-nspawn
   /usr/local/bin/nm-connection-editor /usr/local/bin/makechrootpkg /usr/local/bin/mkarchroot /usr/libexec/polkit-agent-helper-1
@@ -24,6 +24,8 @@ reset_root() {
   [[ -f /etc/environment.orig ]] || cp /etc/environment /etc/environment.orig
   cp /etc/environment.orig /etc/environment
   rm -f /etc/environment.toolbox.bak
+  [[ -f /etc/pacman.conf.orig ]] || printf '[options]\nArchitecture = auto\n\n[system]\nInclude = /etc/pacman.d/mirrorlist\n\n[world]\nInclude = /etc/pacman.d/mirrorlist\n' > /etc/pacman.conf.orig
+  cp /etc/pacman.conf.orig /etc/pacman.conf
 }
 
 common_setup() {

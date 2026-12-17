@@ -20,9 +20,14 @@
 #   the move there (see queue_finish).
 # - GNOME: Artix stopped supporting GNOME at 49 (forum.artixlinux.org topic
 #   8700). gnome-session leaves starting gnome-shell and the settings daemons to
-#   systemd; galaxy's gnome-session-sysvinit supplies that piece instead. It
-#   conflicts with GDM, so GNOME logs in through greetd + regreet (a graphical
-#   login screen, run inside a minimal sway; Artix doesn't package cage).
+#   systemd; gnome-session-sysvinit supplies that piece instead. Galaxy's build
+#   of it conflicts with GDM, and GDM has no account to run its login screen
+#   as. The gnome-artix repo (github.com/ilikehamradio/gnome-artix-packages)
+#   carries a build that works with GDM, plus gdm-artix-support for the
+#   account and login setup, each tested on an Artix VM before it is published.
+#   So GNOME logs in through GDM. greetd + regreet (a graphical login screen run
+#   inside a minimal sway; Artix doesn't package cage) stays as an optional
+#   fallback for when a GNOME update breaks GDM.
 
 TOOLBOX_NAME="Artix Linux Toolbox"
 TOOLBOX_VERSION="1.0.0"
@@ -246,6 +251,39 @@ greetd_at_boot() {
   return 0
 }
 
+# Start GDM at boot, the same way (a boot.d link, effective on reboot)
+gdm_at_boot() {
+  sudo rm -f /etc/dinit.d/boot.d/sddm /etc/dinit.d/boot.d/greetd /etc/dinit.d/boot.d/cosmic-greeter-daemon
+  [[ -L /etc/dinit.d/boot.d/gdm ]] || sudo ln -sfn ../gdm /etc/dinit.d/boot.d/gdm
+  return 0
+}
+
+# The gnome-artix pacman repo: gnome-session-sysvinit built to work with GDM,
+# and gdm-artix-support. It goes above [system] because pacman takes a package
+# from the first repo that lists it, and galaxy has a gnome-session-sysvinit of
+# its own that can't be installed next to GDM. The packages aren't signed yet,
+# hence the SigLevel, which applies to this repo only.
+GNOME_ARTIX_SERVER=https://github.com/ilikehamradio/gnome-artix-packages/releases/download/stable
+gnome_artix_repo() {
+  local conf=/etc/pacman.conf
+  if ! grep -q '^\[gnome-artix\]' "$conf"; then
+    if grep -q '^\[system\]' "$conf"; then
+      sudo sed -i "0,/^\[system\]/s||[gnome-artix]\nSigLevel = Optional TrustAll\nServer = $GNOME_ARTIX_SERVER\n\n[system]|" "$conf"
+    else
+      echo "ERROR: no [system] repo in $conf to put [gnome-artix] above; add it by hand." >&2
+      return 2
+    fi
+    echo "added the [gnome-artix] repo to $conf"
+  fi
+  # -Syu, not -Sy: installing from a freshly synced database onto packages
+  # that weren't upgraded with it is a partial upgrade
+  sudo pacman -Syu --noconfirm || return 2
+  if ! pacman -Sl gnome-artix &>/dev/null; then
+    echo "ERROR: the [gnome-artix] repo did not sync; check $conf and your connection." >&2
+    return 2
+  fi
+}
+
 # Unlock gnome-keyring at login so apps like Nextcloud, Brave and gh stay
 # signed in after a reboot. Without systemd nothing starts or unlocks the
 # keyring: it starts locked the first time an app asks for a secret, and the
@@ -287,12 +325,17 @@ greetd_pam_keyring() {
 # operation Deploy not allowed for user", with no password prompt. So the hook
 # starts the bus, and replaces one left outside a live session (dinit's own,
 # or one from an earlier login); the user dinit "dbus" service only waits for it.
+#
+# Not under GDM ($GDMSESSION): by the time the login shell runs, GDM and
+# gnome-session are already connected to a bus, and replacing it there ends the
+# login. gnome-session-sysvinit from gnome-artix starts the in-session bus at
+# the same path itself.
 dbus_user_bus() {
   local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/dinit.d" changed=
   put_file --sudo /etc/profile.d/dbus-user-bus.sh <<'EOF' && changed=1
 # Session D-Bus for a graphical login, run inside the elogind login session so
 # polkit sees the apps it starts as active and local (see artix-toolbox.sh)
-if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$XDG_SESSION_ID" ]; then
+if [ -z "$GDMSESSION" ] && [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$XDG_SESSION_ID" ]; then
   case $XDG_SESSION_TYPE in wayland|x11)
     _bus=$XDG_RUNTIME_DIR/bus
     # PID of the bus already on that socket, if any
@@ -436,10 +479,15 @@ remove_gnome() {
   keep=$(IFS='|'; echo "$*")
   pkgs=$( { pacman -Sgq gnome gnome-extra 2>/dev/null; printf '%s\n' gnome-session-sysvinit gnome-shell \
       mutter gnome-shell-extensions gnome-tweaks gnome-browser-connector extension-manager esettingsd \
-      greetd-tuigreet greetd-regreet sway gdm gdm-dinit; } | sort -u | grep -vxE "${keep:-^$}" )
+      greetd-tuigreet greetd-regreet sway gdm gdm-dinit gdm-artix-support; } | sort -u | grep -vxE "${keep:-^$}" )
   if ! remove_set $pkgs; then
     echo "warning: GNOME package removal failed; check pacman output above" >&2
     return 1
+  fi
+  # The gnome-artix repo only carries GNOME's login pieces; drop it with them
+  if ! have_pkg gnome-session-sysvinit && ! have_pkg gdm-artix-support && grep -q '^\[gnome-artix\]' /etc/pacman.conf 2>/dev/null; then
+    sudo sed -i '/^\[gnome-artix\]$/,/^$/d' /etc/pacman.conf
+    echo "removed the [gnome-artix] repo from /etc/pacman.conf"
   fi
   # esettingsd replaced blocaled; put it back for locale and keyboard settings
   [[ " $REMOVED " == *" esettingsd "* ]] && ! have_pkg esettingsd && pkg_install blocaled
@@ -1289,16 +1337,16 @@ task_plasma_restore_config() {
 # =============================================================================
 # GNOME (early: desktop, login screen, keyring, settings)
 # =============================================================================
-task gnome_desktop gnome "Install GNOME (gnome-session-sysvinit, no GDM)"
+task gnome_desktop gnome "Install GNOME (session leader from the gnome-artix repo)"
 task_gnome_desktop() {
-  # GDM can't run here: gnome-session-sysvinit conflicts with it (GDM needs
-  # systemd for its login screen). Take it out if it was installed, since
-  # --noconfirm answers "no" to removing a conflict and the install would fail.
-  dm_remove gdm-dinit gdm
-  sudo rm -f /etc/dinit.d/boot.d/gdm
-  # The whole gnome group except gdm, gnome-remote-desktop (needs systemd),
-  # gnome-software (Haul replaces it), epiphany (Brave is the browser) and
-  # gnome-tour.
+  # gnome-session-sysvinit has to come from gnome-artix: galaxy's conflicts
+  # with GDM. With the repo above [system], pacman picks the right one, and
+  # upgrades galaxy's if that is what's installed.
+  gnome_artix_repo || return 2
+  # The whole gnome group except gdm (the login screen task installs it, so
+  # GNOME can also be set up with the greetd fallback), gnome-remote-desktop
+  # (needs systemd), gnome-software (Haul replaces it), epiphany (Brave is the
+  # browser) and gnome-tour.
   # geocode-glib is named first: Artix's repos still carry the old split
   # geocode-glib-2 and geocode-glib-common, which the newer geocode-glib
   # replaces (and provides geocode-glib-2). Left to resolve gnome-clocks,
@@ -1323,8 +1371,26 @@ task_gnome_esettingsd() {
   pkg_install esettingsd || pkg_install blocaled
 }
 
-task gnome_greeter gnome "Login screen: greetd + regreet (graphical) on VT 7"
+task gnome_greeter gnome "Login screen: GDM"
 task_gnome_greeter() {
+  gnome_artix_repo || return 2
+  dm_remove sddm-dinit greetd-dinit
+  # gdm-artix-support creates the gdm-greeter account GDM's login screen runs
+  # as, sets up GDM's PAM stacks, and pulls in the session leader.
+  pkg_install gdm gdm-dinit gdm-artix-support
+  if [[ ! -f /etc/dinit.d/gdm || ! -x /usr/lib/gnome-session-init-worker ]] || ! id gdm-greeter &>/dev/null; then
+    echo "ERROR: gdm, gdm-dinit or gdm-artix-support did not install; leaving the current display manager alone." >&2
+    return 2
+  fi
+  if [[ $(pacman -Qi gnome-session-sysvinit 2>/dev/null | sed -n 's/^Conflicts With *: *//p') == *gdm* ]]; then
+    echo "ERROR: gnome-session-sysvinit is galaxy's build, which conflicts with GDM; [gnome-artix] must be above [system] in /etc/pacman.conf." >&2
+    return 2
+  fi
+  gdm_at_boot
+}
+
+task gnome_greeter_greetd gnome "Login screen: greetd + regreet in place of GDM (fallback)" off
+task_gnome_greeter_greetd() {
   dm_remove sddm-dinit gdm-dinit
   sudo rm -f /etc/dinit.d/boot.d/gdm
   # regreet needs a Wayland compositor to run in: a minimal sway that exits once
@@ -1366,8 +1432,10 @@ EOF
 
 task gnome_keyring gnome "Unlock gnome-keyring at login (PAM + session bus)"
 task_gnome_keyring() {
-  # GDM's PAM setup would do this; greetd's doesn't. gnome-session re-execs
-  # through a login shell, where dbus_user_bus starts the shared session bus.
+  # GDM's own PAM stacks unlock the keyring; the greetd fallback's needs the
+  # lines added. dbus_user_bus gives the user's dinit a "dbus" service that waits
+  # for the session bus (GNOME's session leader starts it under GDM, the login
+  # shell hook under greetd), so PipeWire shares the desktop's bus.
   pkg_install seahorse gnome-keyring
   greetd_pam_keyring
   dbus_user_bus

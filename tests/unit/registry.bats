@@ -26,9 +26,12 @@ setup() { common_setup; }
   done
 }
 
-@test "every task is on by default" {
+@test "every task is on by default, bar the fallbacks" {
   local id
-  for id in "${TASK_IDS[@]}"; do [ "${TASK_DEFAULT[$id]}" = on ]; done
+  for id in "${TASK_IDS[@]}"; do
+    [[ $id == gnome_greeter_greetd ]] && { [ "${TASK_DEFAULT[$id]}" = off ]; continue; }
+    [ "${TASK_DEFAULT[$id]}" = on ]
+  done
 }
 
 @test "each desktop has its own tasks" {
@@ -92,7 +95,12 @@ pos() { local i; for i in "${!TASK_IDS[@]}"; do [[ ${TASK_IDS[$i]} == "$1" ]] &&
   DESKTOP=gnome
   select_from_args
   [ "$(count_selected general)" -eq "$(section_tasks general | wc -l)" ]
-  [ "$(count_selected gnome)" -eq "$(section_tasks gnome | wc -l)" ]
+  # every GNOME task except the ones that are off unless picked (the greetd fallback)
+  local id on=0
+  for id in $(section_tasks gnome); do [[ ${TASK_DEFAULT[$id]} == on ]] && on=$((on + 1)); done
+  [ "$(count_selected gnome)" -eq "$on" ]
+  [ "$on" -lt "$(section_tasks gnome | wc -l)" ]
+  [[ -z ${SELECTED[gnome_greeter_greetd]:-} ]]
   [ "$(count_selected cosmic)" -eq 0 ]
   [ "$(count_selected plasma)" -eq 0 ]
 }

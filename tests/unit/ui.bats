@@ -65,9 +65,9 @@ whiptail() {
   [ "$DESKTOP" = gnome ]
   [ "$(count_selected gnome)" -eq $(( $(section_tasks gnome | wc -l) - 1 )) ]
   [ -z "${SELECTED[gnome_shred]:-}" ]
-  # The checklist offered every task ticked
+  # The checklist offered every task ticked, bar the ones that are off unless picked
   local id
-  for id in $(section_tasks gnome); do grep -qF "$id ${TASK_LABEL[$id]} ON" "$STUB_LOG"; done
+  for id in $(section_tasks gnome); do grep -qF "$id ${TASK_LABEL[$id]} ${TASK_DEFAULT[$id]^^}" "$STUB_LOG"; done
 }
 
 @test "switching desktop drops the old desktop's tasks" {

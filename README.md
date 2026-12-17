@@ -32,9 +32,11 @@ What each desktop gets, roughly:
 - **KDE Plasma**: SDDM, the everyday KDE apps (no Discover), Gmail and Google
   Calendar notifications (Akonadi, KMail, Merkuro), a shared session bus so
   sound works, and Dolphin, KWin, Print key and lock screen fixes.
-- **GNOME**: Artix dropped GNOME support at 49, so it runs through
-  `gnome-session-sysvinit` with a greetd + regreet login screen instead of GDM,
-  plus settings panel fixes and extensions.
+- **GNOME**: Artix dropped GNOME support at 49, so the session leader and the
+  GDM glue come from the
+  [gnome-artix](https://github.com/ilikehamradio/gnome-artix-packages) repo,
+  which the toolbox adds to pacman. GDM is the login screen (greetd + regreet
+  stays as a fallback task), plus settings panel fixes and extensions.
 
 Run it as your normal user, not root or with sudo; it asks for your sudo
 password when needed. Every task is safe to run again: what's already done is

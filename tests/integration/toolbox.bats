@@ -20,7 +20,8 @@ setup_file() {
 @test "dry run lists the desktop migration and changes nothing" {
   run "$TOOLBOX" --desktop gnome --dry-run
   [ "$status" -eq 0 ]
-  [[ $output == *"Install GNOME (gnome-session-sysvinit, no GDM)"* ]]
+  [[ $output == *"Install GNOME (session leader from the gnome-artix repo)"* ]]
+  [[ $output == *"Login screen: GDM"* ]]
   [[ $output == *"Remove KDE Plasma and COSMIC with all their apps"* ]]
   [[ $output == *"GNOME migration: "*" tasks done."* ]]
   ! pacman -Q gnome-shell
