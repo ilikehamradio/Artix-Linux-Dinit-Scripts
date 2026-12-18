@@ -3028,8 +3028,10 @@ plasma_browser() {
   else
     sed -i '/^BrowserApplication=/d' "$cfg/kdeglobals" 2>/dev/null || true
   fi
-  # Dead shortcuts and default-app entries for Firefox
-  if ! desktop_exists firefox.desktop; then
+  # Dead shortcuts and default-app entries for Firefox. Only an installed
+  # Firefox counts: a launcher left in ~/.local/share/applications is one of
+  # the dead shortcuts.
+  if ! have_pkg firefox && [[ ! -f /usr/share/applications/firefox.desktop && ! -f /usr/local/share/applications/firefox.desktop ]]; then
     rm -f ~/.local/share/applications/firefox*.desktop ~/Desktop/firefox*.desktop
     [[ -f $cfg/mimeapps.list ]] && sed -i -E '/^[^=]+=firefox[^;]*\.desktop;?$/d; s/(=|;)firefox[^;]*\.desktop;?/\1/g' "$cfg/mimeapps.list"
   fi

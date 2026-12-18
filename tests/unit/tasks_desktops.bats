@@ -122,9 +122,11 @@ fake_greetd() {
   mkdir -p /usr/share/cosmic/com.system76.CosmicAppList/v1
   printf '[\n    "com.system76.CosmicFiles",\n    "firefox",\n]\n' > /usr/share/cosmic/com.system76.CosmicAppList/v1/favorites
   FAKE_BROWSER=brave-origin.desktop
+  touch /usr/share/applications/brave-origin.desktop
   t task_cosmic_dock
   grep -q '"brave-origin"' "$HOME/.config/cosmic/com.system76.CosmicAppList/v1/favorites"
   ! grep -q firefox "$HOME/.config/cosmic/com.system76.CosmicAppList/v1/favorites"
+  rm -f /usr/share/applications/brave-origin.desktop
 }
 
 @test "cosmic_dock sets Brave as the default browser when there is none" {
@@ -385,7 +387,7 @@ fake_greetd() {
 }
 
 @test "plasma_defaults: browser set for KDE, panel pins it, Firefox and Discover launchers go" {
-  touch /usr/share/applications/brave-origin.desktop
+  touch /usr/share/applications/brave-origin.desktop /usr/share/applications/a.desktop
   mkdir -p "$HOME/.local/share/applications"
   touch "$HOME/.local/share/applications/firefox.desktop"
   printf '[Default Applications]\ntext/html=firefox.desktop\nimage/png=a.desktop;firefox.desktop;\n' > "$HOME/.config/mimeapps.list"
@@ -530,17 +532,21 @@ fake_greetd() {
 
 @test "gnome_dash waits for a desktop session" {
   FAKE_BROWSER=brave-origin.desktop
+  touch /usr/share/applications/brave-origin.desktop
   run t task_gnome_dash
   [ "$status" -eq 3 ]
   not_called "gsettings"
+  rm -f /usr/share/applications/brave-origin.desktop
 }
 
 @test "gnome_dash swaps Epiphany for the browser and drops Software" {
   DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/bus
   FAKE_BROWSER=brave-origin.desktop
+  touch /usr/share/applications/brave-origin.desktop
   FAKE_GSETTINGS_GET="['org.gnome.Epiphany.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Software.desktop']"
   t task_gnome_dash
   called "gsettings set org.gnome.shell favorite-apps ['brave-origin.desktop', 'org.gnome.Nautilus.desktop']"
+  rm -f /usr/share/applications/brave-origin.desktop
 }
 
 @test "gnome_remove_others waits until you're out of KDE or COSMIC" {
@@ -1051,4 +1057,14 @@ fake_ego() {
   t purge_cosmic_files
   [ ! -e "$HOME/.config/qt5ct" ]
   [ -e "$HOME/.config/qt6ct/qt6ct.conf" ]
+}
+
+@test "plasma_defaults keeps Firefox's launchers and defaults while Firefox is installed" {
+  installed firefox
+  mkdir -p "$HOME/.local/share/applications"
+  touch "$HOME/.local/share/applications/firefox.desktop"
+  printf '[Default Applications]\nimage/png=a.desktop;firefox.desktop;\n' > "$HOME/.config/mimeapps.list"
+  t task_plasma_defaults
+  [ -e "$HOME/.local/share/applications/firefox.desktop" ]
+  grep -q firefox "$HOME/.config/mimeapps.list"
 }
