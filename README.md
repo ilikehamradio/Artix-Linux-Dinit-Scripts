@@ -118,6 +118,35 @@ nothing on the host is changed.
 `tests/vm/secrets.sh <init>` checks the saved-password copy both ways, and
 `tests/vm/greetd-gnome.sh <init>` GNOME with the greetd + regreet login screen.
 
+### What has been tested
+
+The toolbox has been run for real, in fresh Artix VMs, on all four inits:
+dinit, OpenRC, runit and s6. On each one:
+
+- First install of each desktop (Plasma, COSMIC, GNOME) on a machine with none.
+- Every switch between the three desktops, in both directions (all six). After
+  each switch, nothing of the old desktop is left: no packages, enabled
+  services, system accounts, files under `/etc` and `/var/lib`, extra pacman
+  repo or settings that change the new desktop.
+- The first login on a login screen that has never been used, arriving from
+  each of the other desktops, lands in the new desktop.
+- GNOME gets its login and session packages from the
+  [gnome-artix](https://github.com/ilikehamradio/gnome-artix-packages) repo,
+  at the versions that repo carries, and removes them cleanly when you switch away.
+- Saved passwords copy both ways between gnome-keyring and KWallet, and the
+  original store is never touched.
+- The optional tasks work and survive a reboot: KVM and libvirt (`/dev/kvm`
+  usable), printing (CUPS, Avahi, cups-browsed), Syncthing, Ollama, SnapPea and
+  the cosmic-greeter rebuild.
+
+Also tested: GNOME with the greetd + regreet login screen in place of GDM
+(runit), and installs recovering by themselves from a corrupted download or an
+out-of-date package list (dinit). The unit tests (276) and shellcheck pass.
+
+Not covered: real hardware (GPU drivers, Wi-Fi, Bluetooth, laptop lid,
+multiple monitors). After a password copy to or from KWallet, Brave, Chrome
+and Chromium ask you to sign in once more.
+
 Unofficial: not affiliated with the Artix Linux project.
 
 ## Background
