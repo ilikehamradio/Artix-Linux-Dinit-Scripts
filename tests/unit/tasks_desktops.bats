@@ -417,7 +417,8 @@ fake_greetd() {
   grep -q '^\[gnome-artix\]' /etc/pacman.conf
   ! grep -q "pacman -Rdd" "$STUB_LOG"
   grep "pacman -S --needed" "$STUB_LOG" | grep -q gnome-session-sysvinit
-  ! grep "pacman -S --needed" "$STUB_LOG" | grep -qE ' (gdm|gnome-remote-desktop|gnome-software|epiphany|gnome-tour)( |$)'
+  ! grep "pacman -S --needed" "$STUB_LOG" | grep -qE ' (gdm|gnome-software|epiphany|gnome-tour)( |$)'
+  grep "pacman -S --needed" "$STUB_LOG" | grep -q ' gnome-remote-desktop'
 }
 
 @test "gnome_desktop names geocode-glib so pacman doesn't pick the stale geocode-glib-2" {
@@ -892,6 +893,7 @@ fake_ego() {
 
 # --- Removing the old desktop entirely ----------------------------------------
 @test "purge_cosmic_files: greeter account, Qt colors, dconf database, gtk.css link into COSMIC's folder" {
+  installed qt6ct
   getent() { [[ $1 == passwd || $1 == group ]] && [[ $2 == cosmic-greeter ]]; }
   userdel() { log_call "userdel $*"; }
   groupdel() { log_call "groupdel $*"; }
@@ -1024,4 +1026,29 @@ fake_ego() {
   done
   not_called "pacman -Rdd"
   [ -L /etc/dinit.d/boot.d/sddm ]
+}
+
+@test "plasma_sddm makes SDDM offer Plasma, and leaves a remembered Plasma session alone" {
+  svc_installed sddm
+  mkdir -p /var/lib/sddm
+  printf '[Last]\nUser=me\nSession=/usr/share/wayland-sessions/gnome-classic.desktop\n' > /var/lib/sddm/state.conf
+  t task_plasma_sddm
+  grep -qx 'Session=/usr/share/wayland-sessions/plasma.desktop' /var/lib/sddm/state.conf
+  grep -qx 'User=me' /var/lib/sddm/state.conf
+  printf '[Last]\nSession=/usr/share/xsessions/plasmax11.desktop\n' > /var/lib/sddm/state.conf
+  t task_plasma_sddm
+  grep -qx 'Session=/usr/share/xsessions/plasmax11.desktop' /var/lib/sddm/state.conf
+  rm /var/lib/sddm/state.conf
+  t task_plasma_sddm
+  grep -qx 'Session=/usr/share/wayland-sessions/plasma.desktop' /var/lib/sddm/state.conf
+}
+
+@test "purge_cosmic_files drops the Qt settings COSMIC wrote when qt5ct/qt6ct aren't installed" {
+  installed qt6ct
+  mkdir -p "$HOME/.config/qt5ct" "$HOME/.config/qt6ct"
+  echo '[Appearance]' > "$HOME/.config/qt5ct/qt5ct.conf"
+  echo '[Appearance]' > "$HOME/.config/qt6ct/qt6ct.conf"
+  t purge_cosmic_files
+  [ ! -e "$HOME/.config/qt5ct" ]
+  [ -e "$HOME/.config/qt6ct/qt6ct.conf" ]
 }

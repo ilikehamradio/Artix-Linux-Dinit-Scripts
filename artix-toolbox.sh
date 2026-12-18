@@ -907,6 +907,11 @@ remove_kde() {
   grep -qs ksecretd ~/.local/share/dbus-1/services/org.freedesktop.secrets.service \
     && rm -f ~/.local/share/dbus-1/services/org.freedesktop.secrets.service
   rm -f ~/.config/autostart/zz-kwallet-pam-unlock.desktop
+  # SDDM's account and what it remembered
+  if ! have_pkg sddm; then
+    drop_account sddm sddm
+    sudo rm -rf /var/lib/sddm
+  fi
 
   # No KDE left to remove (cleaned up on an earlier run): leave config that
   # other apps have since created alone
@@ -954,6 +959,17 @@ remove_gnome() {
   if ! have_pkg gnome-session-sysvinit && ! have_pkg gdm-artix-support && grep -q '^\[gnome-artix\]' /etc/pacman.conf 2>/dev/null; then
     sudo sed -i '/^\[gnome-artix\]$/,/^$/d' /etc/pacman.conf
     echo "removed the [gnome-artix] repo from /etc/pacman.conf"
+    # and the key it was trusted with
+    sudo pacman-key --list-keys "$GNOME_ARTIX_KEY" &>/dev/null && sudo pacman-key --delete "$GNOME_ARTIX_KEY" &>/dev/null
+  fi
+  # The login screen's and remote login's accounts and state
+  if ! have_pkg gdm; then
+    drop_account gdm gdm gdm-greeter
+    sudo rm -rf /var/lib/gdm
+  fi
+  if ! have_pkg gnome-remote-desktop; then
+    drop_account gnome-remote-desktop gnome-remote-desktop
+    sudo rm -rf /var/lib/gnome-remote-desktop
   fi
   # esettingsd replaced blocaled; put it back for locale and keyboard settings
   [[ " $REMOVED " == *" esettingsd "* ]] && ! have_pkg esettingsd && pkg_install blocaled
@@ -1006,8 +1022,31 @@ remove_snappea() {
 # SnapPea files, portal config, the Flatpak remote, generated GTK theme files,
 # Qt color schemes, file associations, and its config, state and cache. For
 # use once COSMIC's packages are gone; ~/.config.pre-* still has the config.
+# pacman leaves the accounts a package's sysusers file made, and the state
+# they own. drop_account PACKAGE ACCOUNT... removes them once PACKAGE is gone.
+drop_account() {
+  local pkg=$1 a; shift
+  have_pkg "$pkg" && return 0
+  for a; do
+    getent passwd "$a" >/dev/null && sudo userdel "$a"
+    getent group "$a" >/dev/null && sudo groupdel "$a"
+  done
+  return 0
+}
+
+# What greetd leaves once its package is gone: edited config (pacman keeps it
+# as .pacsave), its "greeter" account, its log, and on s6 the service written
+# for it here.
+purge_greetd() {
+  have_pkg greetd && return 0
+  sudo rm -rf /etc/greetd /var/lib/greetd /var/log/dinit/greetd.log
+  [[ $INIT != s6 ]] || svc_undefine greetd
+  drop_account greetd greeter
+}
+
 purge_cosmic_files() {
   local f
+  purge_greetd
   svc_undefine cosmic-greeter-daemon
   sudo rm -f /var/log/cosmic-greeter-daemon.log \
     /var/log/dinit/cosmic-greeter-daemon.log /etc/profile.d/cosmic-session-log.sh \
@@ -1064,6 +1103,13 @@ purge_cosmic_files() {
   rm -f ~/.config/qt5ct/colors/Cosmic*.conf ~/.config/qt6ct/colors/Cosmic*.conf
   for f in ~/.config/qt5ct/qt5ct.conf ~/.config/qt6ct/qt6ct.conf; do
     grep -qs '^color_scheme_path=.*/Cosmic' "$f" && sed -i '/^color_scheme_path=.*\/Cosmic/d' "$f"
+  done
+  # Without qt5ct/qt6ct installed nothing reads those settings: COSMIC wrote
+  # them, the user did not
+  for f in qt5ct qt6ct; do
+    have_pkg "$f" && continue
+    rm -f ~/.config/"$f/$f.conf"
+    rmdir ~/.config/"$f"/colors ~/.config/"$f" 2>/dev/null || true
   done
 
   # File associations pointing at COSMIC apps (the new desktop's defaults are
@@ -1648,6 +1694,23 @@ EOF
 # =============================================================================
 # KDE Plasma (early: display manager, desktop, removing COSMIC and GNOME)
 # =============================================================================
+# SDDM with nothing remembered offers the first session by name, which is
+# GNOME Classic while GNOME is still installed; the first login after a move
+# to Plasma would land back in GNOME. A Plasma session already remembered
+# (Wayland or X11) is left alone.
+sddm_offer_plasma() {
+  local state=/var/lib/sddm/state.conf session=/usr/share/wayland-sessions/plasma.desktop
+  sudo grep -qE "^Session=.*/plasma[^/]*\.desktop\$" "$state" 2>/dev/null && return 0
+  sudo mkdir -p /var/lib/sddm
+  if sudo grep -q "^Session=" "$state" 2>/dev/null; then
+    sudo sed -i "s|^Session=.*|Session=$session|" "$state"
+  else
+    printf "[Last]\nSession=%s\n" "$session" | sudo tee "$state" >/dev/null
+  fi
+  sudo chown sddm:sddm /var/lib/sddm "$state" 2>/dev/null || true
+  echo "SDDM will offer the Plasma session at the next login"
+}
+
 task plasma_sddm plasma "Login screen: SDDM (takes over from greetd)"
 task_plasma_sddm() {
   # Install explicitly instead of relying on the ISO, and take over from greetd
@@ -1664,6 +1727,7 @@ task_plasma_sddm() {
   # takes the screen from the desktop this is running in, mid-run. It
   # takes effect on reboot.
   dm_at_boot sddm
+  sddm_offer_plasma
 }
 
 task plasma_desktop plasma "Install Plasma and its everyday apps"
@@ -1775,12 +1839,7 @@ task_plasma_remove_cosmic() {
   # Config greetd left behind (pacman keeps edited files as .pacsave), its
   # "greeter" account and log (pacman leaves sysusers accounts), and what the
   # COSMIC packages left
-  if ! have_pkg greetd; then
-    sudo rm -rf /etc/greetd /var/lib/greetd /var/log/dinit/greetd.log
-    [[ $INIT != s6 ]] || svc_undefine greetd
-    getent passwd greeter >/dev/null && sudo userdel greeter
-    getent group greeter >/dev/null && sudo groupdel greeter
-  fi
+  purge_greetd
   installed_of cosmic-session cosmic-comp | grep -q . || purge_cosmic_files
   return 0
 }
@@ -1819,15 +1878,14 @@ task_gnome_desktop() {
   # upgrades galaxy's if that is what's installed.
   gnome_artix_repo || return 2
   # The whole gnome group except gdm (the login screen task installs it, so
-  # GNOME can also be set up with the greetd fallback), gnome-remote-desktop
-  # (needs systemd), gnome-software (Haul replaces it), epiphany (Brave is the
-  # browser) and gnome-tour.
+  # GNOME can also be set up with the greetd fallback), gnome-software (Haul
+  # replaces it), epiphany (Brave is the browser) and gnome-tour.
   # geocode-glib is named first: Artix's repos still carry the old split
   # geocode-glib-2 and geocode-glib-common, which the newer geocode-glib
   # replaces (and provides geocode-glib-2). Left to resolve gnome-clocks,
   # gnome-maps and gnome-settings-daemon's "geocode-glib-2" itself, pacman picks
   # the stale package and the whole install fails on the conflict.
-  pkg_install geocode-glib $(pacman -Sgq gnome | grep -vxE 'gdm|gnome-remote-desktop|gnome-software|epiphany|gnome-tour') \
+  pkg_install geocode-glib $(pacman -Sgq gnome | grep -vxE 'gdm|gnome-software|epiphany|gnome-tour') \
     gnome-session-sysvinit gnome-shell-extensions gnome-tweaks file-roller seahorse gnome-keyring
   if [[ ! -x /usr/lib/gnome-session-init-worker || ! -x /usr/bin/gnome-shell ]]; then
     echo "ERROR: GNOME or gnome-session-sysvinit did not install; leaving the login screen alone." >&2

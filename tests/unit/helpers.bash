@@ -7,7 +7,7 @@
 TOOLBOX=${TOOLBOX:-/src/artix-toolbox.sh}
 
 # Paths tasks write outside $HOME; cleared before every test
-TOUCHED=(/etc/dinit.d /etc/init.d /etc/runlevels /etc/runit /etc/s6 /etc/local.d /etc/xdg/autostart/session-audio.desktop /usr/local/lib/session-audio /var/log/cosmic-greeter-daemon.log /etc/pacman.conf /etc/dbus-1/session.d /etc/greetd /etc/pam.d/greetd /etc/pam.d/greetd.bak /etc/pam.d/kde /etc/profile.d/dbus-user-bus.sh
+TOUCHED=(/var/lib/sddm /etc/dinit.d /etc/init.d /etc/runlevels /etc/runit /etc/s6 /etc/local.d /etc/xdg/autostart/session-audio.desktop /usr/local/lib/session-audio /var/log/cosmic-greeter-daemon.log /etc/pacman.conf /etc/dbus-1/session.d /etc/greetd /etc/pam.d/greetd /etc/pam.d/greetd.bak /etc/pam.d/kde /etc/profile.d/dbus-user-bus.sh
   /etc/profile.d/cosmic-session-log.sh /etc/sddm.conf.d /etc/paru.conf /etc/cups /etc/modules-load.d
   /usr/local/lib/backlight-state /usr/local/lib/numlock-on /usr/local/lib/wait-session-bus /usr/local/bin/arch-nspawn
   /usr/local/bin/nm-connection-editor /usr/local/bin/makechrootpkg /usr/local/bin/mkarchroot /usr/libexec/polkit-agent-helper-1

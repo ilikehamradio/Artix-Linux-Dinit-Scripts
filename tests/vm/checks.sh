@@ -91,6 +91,36 @@ moved)
   chk "no other init's service packages installed" sh -c \
     "[ -z \"\$(pacman -Qq | grep -E -- '-(dinit|openrc|runit|s6)\$' | grep -vE -- '-$init\$' | grep -vE '^(s6|dinit|runit|openrc)-|^elogind-|^turnstile-')\" ]"
   chk "desktop still up after the move" pgrep -u tester -x "$proc"
+  # What the desktops that were left behind still have on the machine. Listed,
+  # not judged: some of it is shared with the desktop that stayed.
+  left() { local what=$1; shift; local out; out=$("$@" 2>/dev/null | tr '\n' ' '); [ -z "${out// /}" ] || echo "LEFT  $arg: $what: $out"; }
+  for old in plasma cosmic gnome; do
+    [ "$old" = "$arg" ] && continue
+    case $old in
+      plasma) grp="plasma kde-applications" extra="sddm sddm-$init kwallet kwallet-pam ksshaskpass" dms="sddm" users="sddm"
+              etc="/etc/sddm.conf /etc/sddm.conf.d /etc/pam.d/sddm /etc/xdg/kdeglobals"
+              home=".config/kdeglobals .config/kwinrc .config/plasmarc .config/plasmashellrc .config/plasma-org.kde.plasma.desktop-appletsrc .config/kwalletrc .config/kdedefaults .config/kscreenlockerrc .config/ksmserverrc .config/dolphinrc .config/konsolerc .local/share/kwalletd .local/share/plasma .local/share/konsole .local/share/dolphin .cache/plasmashell" ;;
+      cosmic) grp="cosmic" extra="greetd greetd-$init cosmic-greeter greetd-regreet greetd-tuigreet" dms="greetd cosmic-greeter-daemon" users="cosmic-greeter greeter"
+              etc="/etc/greetd /etc/pam.d/greetd /etc/pam.d/cosmic-greeter /var/lib/cosmic-greeter"
+              home=".config/cosmic .local/state/cosmic .local/share/cosmic .local/state/cosmic-comp .cache/cosmic" ;;
+      gnome)  grp="gnome gnome-extra" extra="gdm gdm-$init libgdm gnome-remote-desktop gnome-session-sysvinit gdm-artix-support gnome-shell-extensions gnome-tweaks esettingsd gnome-browser-connector extension-manager" dms="gdm gnome-remote-desktop" users="gdm gdm-greeter gnome-remote-desktop"
+              etc="/etc/gdm /etc/pam.d/gdm-password /etc/pam.d/gdm-launch-environment /etc/dconf/db/gdm.d /var/lib/gdm /var/lib/gnome-remote-desktop"
+              home=".config/gnome-session .config/gnome-initial-setup-done .config/dconf/user .config/monitors.xml .config/gtk-3.0/settings.ini .config/gtk-4.0/settings.ini .local/share/gnome-shell .local/share/gnome-settings-daemon .local/share/gnome-remote-desktop .local/share/keyrings .cache/gnome-software" ;;
+    esac
+    left "$old packages still installed" sh -c "{ pacman -Qgq $grp; pacman -Qq $extra; } 2>/dev/null | sort -u"
+    for s in $dms; do at_boot "$s" 2>/dev/null && echo "LEFT  $arg: $old service still set to start at boot: $s"; done
+    left "$old accounts" sh -c "for u in $users; do getent passwd \$u >/dev/null && echo \$u; done"
+    left "$old system files" sh -c "for f in $etc; do [ -e \$f ] && echo \$f; done"
+    left "$old per-user files" sh -c "cd $H && for f in $home; do [ -e \$f ] && echo \$f; done"
+    if [ "$old" = gnome ]; then
+      grep -q '^\[gnome-artix\]' /etc/pacman.conf && echo "LEFT  $arg: gnome-artix repo still in /etc/pacman.conf"
+      pacman-key --list-keys 95344B0F9B714C4C41178FCCC43771DEC5DBD0EF >/dev/null 2>&1 && echo "LEFT  $arg: gnome-artix signing key still in pacman's keyring"
+    fi
+  done
+  left "autostart entries (system)" sh -c "ls /etc/xdg/autostart"
+  left "autostart entries (user)" sh -c "ls $H/.config/autostart"
+  left "user default-app and theme files" sh -c "cd $H && find .config/mimeapps.list .config/xdg-desktop-portal .config/environment.d .gtkrc-2.0 .config/gtk-3.0 .config/gtk-4.0 .config/Trolltech.conf .config/qt5ct .config/qt6ct .config/Kvantum .icons .themes -type f -o -type l 2>/dev/null"
+  left "theme environment set system-wide" sh -c "grep -rlE \"QT_QPA_PLATFORMTHEME|GTK_THEME|QT_STYLE_OVERRIDE\" /etc/environment /etc/profile.d /etc/environment.d 2>/dev/null"
   ;;
 esac
 exit $((fails > 0))
