@@ -7,6 +7,9 @@ init=$1
 cp /var/lib/lab/mirrorlist /etc/pacman.d/mirrorlist
 echo labvm > /etc/hostname
 printf '127.0.0.1 localhost labvm\n::1 localhost\n' > /etc/hosts
+# The VM boots the kernel the image was built with (handed to qemu); a newer
+# linux package would leave it without modules (no kvm, no new drivers).
+grep -q '^IgnorePkg *= *linux$' /etc/pacman.conf || sed -i 's/^\[options\]$/[options]\nIgnorePkg = linux/' /etc/pacman.conf
 pacman -Syu --noconfirm >/dev/null
 pacman -S --noconfirm --needed sudo mesa xorg-xwayland pipewire pipewire-pulse wireplumber xdg-utils >/dev/null
 if [ "$init" = dinit ]; then

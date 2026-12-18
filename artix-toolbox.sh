@@ -51,7 +51,9 @@ pkg_install() {
 # pacman -S --needed --noconfirm, once more when a cached package failed its
 # checksum: a repo that rebuilt a package without a new version leaves the old
 # file in pacman's cache, which pacman then rejects (and deletes, so the second
-# try downloads the new one).
+# try downloads the new one). Also once more after a full update when the
+# mirrors no longer have the files pacman asks for: its package lists are older
+# than the mirrors (a bare -Sy would leave a half-upgraded system, so -Syu).
 pacman_get() {
   local out rc=0
   out=$(mktemp)
@@ -62,6 +64,10 @@ pacman_get() {
     echo "a cached package was out of date; downloading it again"
     rc=0
     sudo pacman -S --needed --noconfirm "$@" || rc=$?
+  elif (( rc )) && grep -q 'failed to retrieve some files' "$out"; then
+    echo "the package lists are older than the mirrors; updating the system, then trying again"
+    rc=0
+    sudo pacman -Syu --noconfirm && sudo pacman -S --needed --noconfirm "$@" || rc=$?
   fi
   rm -f "$out"
   return $rc
@@ -291,7 +297,7 @@ svc_at_boot() {
       runit)
         if runit_live; then runit_pending "+$s"
         else sudo ln -sfn "/etc/runit/sv/$s" "/etc/runit/runsvdir/default/$s"; fi ;;
-      s6)     sudo s6 set enable "$s" >/dev/null && changed=1 ;;
+      s6)     sudo s6 set enable -p "$s" >/dev/null && changed=1 ;;
     esac
   done
   [[ -z $changed ]] || s6_apply
@@ -350,7 +356,7 @@ enable_svc() {
           sudo sv up "$svc" >/dev/null || true
         fi ;;
       s6)
-        if ! s6_enabled "$svc"; then sudo s6 set enable "$svc" >/dev/null && s6_apply; fi
+        if ! s6_enabled "$svc"; then sudo s6 set enable -p "$svc" >/dev/null && s6_apply; fi
         [[ ! -e /run/s6-rc ]] || sudo s6 live start "$svc" >/dev/null ;;
     esac
   done
@@ -1309,6 +1315,15 @@ import secretstorage
 cmd, path = sys.argv[1], sys.argv[2]
 conn = secretstorage.dbus_init()
 
+def items_of(col):
+    # One by one: a store can list an item that is gone by the time it is
+    # read (gnome-keyring does), and that must not end the whole copy.
+    for p in col._collection.get_property("Items"):
+        try:
+            yield secretstorage.Item(conn, p, col.session)
+        except Exception:
+            yield None
+
 def unlocked(col):
     if col.is_locked():
         try:
@@ -1323,9 +1338,12 @@ if cmd == "export":
         if col.collection_path.endswith("/session"):
             continue
         if not unlocked(col):
-            skipped += len(list(col.get_all_items()))
+            skipped += len(list(items_of(col)))
             continue
-        for it in col.get_all_items():
+        for it in items_of(col):
+            if it is None:
+                skipped += 1
+                continue
             try:
                 items.append({
                     "label": it.get_label(),
@@ -1385,7 +1403,7 @@ migrate_secrets() {
       return 1
     fi
     read -r n bad <<<"$out"
-    (( bad )) && echo "warning: $bad saved passwords are in a locked part of ${SECRETS_NAME[$from]} and were left out" >&2
+    (( bad )) && echo "warning: $bad saved passwords in ${SECRETS_NAME[$from]} could not be read (locked, or gone) and were left out" >&2
     if (( ! n )); then
       secrets_wipe
       echo "${SECRETS_NAME[$from]} holds no saved passwords; nothing to copy"
@@ -1419,7 +1437,7 @@ migrate_secrets() {
   fi
   if (( rc == 0 )); then
     echo "copied $n saved passwords into ${SECRETS_NAME[$to]}"
-    note "Your saved passwords were copied into ${SECRETS_NAME[$to]}. Browsers keep their own key under a different name in each store, so they may still ask you to sign in once more."
+    note "Your saved passwords were copied into ${SECRETS_NAME[$to]}. Apps that look them up through the Secret Service (libsecret, secret-tool, gh) find them as before. Browsers do not: Brave, Chrome and Chromium keep their own key in a way that does not carry over, so they ask you to sign in to sites once more."
     return 0
   fi
   case $rc in

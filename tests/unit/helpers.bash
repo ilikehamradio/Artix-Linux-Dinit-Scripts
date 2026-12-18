@@ -208,7 +208,7 @@ sv() { log_call "sv $*"; return 0; }
 s6() {
   log_call "s6 $*"
   case "$1 $2" in
-    "set enable")  [[ -d /etc/s6/sv/$3 || -d /etc/s6/sv/$3-srv ]] || return 1; echo "$3" >> /etc/s6/enabled ;;
+    "set enable")  [[ $3 == -p ]] || return 1; [[ -d /etc/s6/sv/$4 || -d /etc/s6/sv/$4-srv ]] || return 1; echo "$4" >> /etc/s6/enabled ;;
     "set disable") sed -i "/^$3\$/d" /etc/s6/enabled ;;
     "set status")  if grep -qx "$3" /etc/s6/enabled; then echo "$3/active"; else echo "$3/usable"; fi ;;
   esac

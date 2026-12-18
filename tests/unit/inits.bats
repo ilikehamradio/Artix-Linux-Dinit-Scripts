@@ -149,7 +149,7 @@ no_dinit() {
   grep -qx ufw /etc/s6/enabled
   called "s6 set commit"
   t enable_svc ufw
-  [ "$(call_count "s6 set enable ufw")" = 1 ]
+  [ "$(call_count "s6 set enable -p ufw")" = 1 ]
   no_dinit
 }
 

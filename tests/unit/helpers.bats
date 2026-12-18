@@ -398,6 +398,26 @@ password   optional     pam_gnome_keyring.so'
   have_pkg foo
 }
 
+@test "pkg_install updates the system and tries again when the mirrors dropped a file" {
+  real_pacman=$(declare -f pacman)
+  eval "${real_pacman/pacman ()/pacman_fake ()}"
+  STALE=1
+  pacman() {
+    if [[ $1 == -S ]] && (( STALE )); then
+      log_call "pacman $*"
+      echo "error: failed retrieving file 'foo-1-1-x86_64.pkg.tar.zst' from m.example : The requested URL returned error: 404" >&2
+      echo "warning: failed to retrieve some files" >&2
+      return 1
+    fi
+    [[ $1 == -Syu ]] && STALE=0
+    pacman_fake "$@"
+  }
+  t pkg_install foo
+  [ "$(grep -c 'pacman -Syu --noconfirm' "$STUB_LOG")" = 1 ]
+  [ "$(grep -c 'pacman -S --needed --noconfirm foo' "$STUB_LOG")" = 2 ]
+  have_pkg foo
+}
+
 @test "pkg_install doesn't retry an ordinary failure" {
   FAKE_FAIL_INSTALL=1
   run pkg_install foo
