@@ -1,6 +1,7 @@
 # Artix Linux Toolbox
 
-One program to set up an Artix Linux (dinit) install: move between the COSMIC,
+One program to set up an Artix Linux install, on any of its init systems
+(dinit, OpenRC, runit, s6): move between the COSMIC,
 KDE Plasma and GNOME desktops, and pick from a pile of general tweaks, fixes
 and apps. It replaces the old `ArtixCosmicDinitScripts.sh`,
 `ArtixPlasmaDinitScripts.sh` and `ArtixGnomeDinitScripts.sh`.
@@ -58,6 +59,36 @@ Without the menus:
 
 `--help` has the full list of options.
 
+## Init systems
+
+It works on all four inits Artix ships, and finds out which one is running by
+itself (`ARTIX_INIT=openrc` and so on overrides that, for a chroot):
+
+| | Service packages | Starts at boot through | Notes |
+|---|---|---|---|
+| dinit | `*-dinit` | a link in `/etc/dinit.d/boot.d` | Sound and Ollama run as user services |
+| OpenRC | `*-openrc` | the `default` runlevel | |
+| runit | `*-runit` | a link in `/etc/runit/runsvdir/default` | Login screen switches are made at the next boot (below) |
+| s6 | `*-s6` | `s6 set enable` | Artix has no greetd service for s6; the toolbox adds one |
+
+Services Artix has no package for (Num Lock, screen brightness, cups-browsed,
+COSMIC's login helper) are written in the running init's own format.
+
+Switching login screens never touches the one you are logged in through; the
+new one takes over at the next boot. How that is done differs:
+
+- dinit, OpenRC: the boot link / runlevel entry changes, nothing is started or
+  stopped.
+- runit starts and stops a service the moment its link changes, so the change
+  is noted in `/etc/runit/toolbox-pending` and made by
+  `/etc/local.d/toolbox-services.start` at boot, before services start.
+- s6 stops a running service when its package is removed, so the old login
+  screen's service package stays until the old desktop is removed.
+
+On OpenRC, runit and s6 nothing runs per-user services, so PipeWire is started
+by an autostart entry inside the desktop session (`/etc/xdg/autostart/session-audio.desktop`),
+unless you already start it yourself, and Ollama starts the same way.
+
 ## Other script
 
 Standalone, not part of the toolbox:
@@ -71,6 +102,11 @@ Standalone, not part of the toolbox:
 the bats unit tests (every task, with pacman/sudo/services faked) and the
 integration tests (real pacman as a sudo user, menus driven through a
 pseudo-terminal). Needs Docker.
+
+`tests/vm/run.sh <dinit|openrc|runit|s6> all` runs the toolbox for real in a
+VM booted on that init: the service tasks, then Plasma, COSMIC, GNOME and back
+to Plasma, logging in through each login screen. Needs Docker, QEMU and KVM;
+nothing on the host is changed.
 
 Unofficial: not affiliated with the Artix Linux project.
 

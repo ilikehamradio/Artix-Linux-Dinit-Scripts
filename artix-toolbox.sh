@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Artix Linux Toolbox
-# One program that sets up an Artix (dinit) install: move between the COSMIC,
+# One program that sets up an Artix install, on any of its init systems (dinit,
+# OpenRC, runit, s6): move between the COSMIC,
 # KDE Plasma and GNOME desktops, and pick from the general tweaks and apps.
 # Every step is additive and safe to re-run: what's already done is left alone.
 #
@@ -147,13 +148,286 @@ ensure_line() {
   sudo grep -qE "^${key}([[:space:]]|$)" "$file" 2>/dev/null || echo "$line" | sudo tee -a "$file" >/dev/null
 }
 
-# Enable (start at boot) and start a system dinit service, if not already
-enable_svc() {
-  local svc
-  for svc; do
-    [[ -e /etc/dinit.d/boot.d/$svc ]] || sudo dinitctl enable "$svc"
-    sudo dinitctl is-started "$svc" &>/dev/null || sudo dinitctl start "$svc"
+# -----------------------------------------------------------------------------
+# Init systems. Artix ships four (dinit, OpenRC, runit, s6) and the toolbox
+# works on each: everything that touches a service goes through the svc_*
+# helpers below, and tasks never name an init's files or commands themselves.
+#
+#                 service lives in            starts at boot when
+#   dinit         /etc/dinit.d/NAME           linked in /etc/dinit.d/boot.d
+#   OpenRC        /etc/init.d/NAME            in the "default" runlevel
+#   runit         /etc/runit/sv/NAME/run      linked in /etc/runit/runsvdir/default
+#   s6            /etc/s6/sv/NAME[-srv]       enabled in the current set (s6 set)
+# -----------------------------------------------------------------------------
+
+# The init this machine runs: what is running now, else what is installed (a
+# chroot or container). ARTIX_INIT overrides. Empty when it is none of the four.
+detect_init() {
+  if [[ -n ${ARTIX_INIT:-} ]]; then echo "$ARTIX_INIT"
+  elif [[ -e /run/dinitctl ]]; then echo dinit
+  elif [[ -e /run/openrc/softlevel ]]; then echo openrc
+  elif [[ -L /run/runit/service ]]; then echo runit
+  elif [[ -e /run/s6-rc ]]; then echo s6
+  elif [[ -d /etc/dinit.d/boot.d ]]; then echo dinit
+  elif [[ -d /etc/runlevels/default ]]; then echo openrc
+  elif [[ -d /etc/runit/runsvdir ]]; then echo runit
+  elif [[ -d /etc/s6/sv ]]; then echo s6
+  fi
+}
+INIT=$(detect_init)
+declare -A INIT_NAME=([dinit]=dinit [openrc]=OpenRC [runit]=runit [s6]=s6)
+
+# Service packages Artix doesn't have; the toolbox writes those services itself
+NO_SVC_PKG=" greetd-s6 "
+
+# svc_pkg NAME... : the packages carrying this init's services (sddm -> sddm-openrc)
+svc_pkg() {
+  local n
+  for n; do [[ $NO_SVC_PKG == *" $n-$INIT "* ]] || echo "$n-$INIT"; done
+}
+
+# All four inits' service packages for NAME... (for removal lists)
+svc_pkg_any() {
+  local n i
+  for n; do for i in dinit openrc runit s6; do echo "$n-$i"; done; done
+}
+
+# True when this init has a service called $1
+svc_exists() {
+  case $INIT in
+    dinit)  [[ -e /etc/dinit.d/$1 ]] ;;
+    openrc) [[ -e /etc/init.d/$1 ]] ;;
+    runit)  [[ -e /etc/runit/sv/$1/run ]] ;;
+    s6)     [[ -e /etc/s6/sv/$1/type || -e /etc/s6/sv/$1-srv/type ]] ;;
+    *)      return 1 ;;
+  esac
+}
+
+# runit starts a service the moment it is linked and stops it the moment the
+# link goes, and a login screen must not change under the desktop it is
+# running. So on a running runit those changes are noted here and made by
+# /etc/local.d/toolbox-services.start, which runit runs at boot before any
+# service starts (and its .stop twin at shutdown, after they have all stopped).
+RUNIT_PENDING=/etc/runit/toolbox-pending
+runit_live() { [[ -L /run/runit/service ]]; }
+runit_pending() {
+  local line=$1 name=${1#?}
+  put_file --sudo /etc/local.d/toolbox-services.start 755 <<'EOF' || true
+#!/bin/sh
+# Written by the Artix Linux Toolbox (see artix-toolbox.sh, runit_pending):
+# service changes that had to wait for the services to be stopped.
+f=/etc/runit/toolbox-pending
+sv=/etc/runit/sv
+[ -f "$f" ] || exit 0
+while read -r l; do
+  n=${l#?}
+  [ -n "$n" ] || continue
+  case $l in
+    +*) [ -e "$sv/$n/run" ] && ln -sfn "$sv/$n" "/etc/runit/runsvdir/default/$n" ;;
+    -*) unlink "/etc/runit/runsvdir/default/$n" 2>/dev/null
+        # what a removed package's service leaves behind (its supervise directory)
+        [ -e "$sv/$n/run" ] || { rm -rf "$sv/$n/supervise"; rmdir "$sv/$n" 2>/dev/null; } ;;
+  esac
+done < "$f"
+unlink "$f"
+EOF
+  [[ -L /etc/local.d/toolbox-services.stop ]] || sudo ln -sfn toolbox-services.start /etc/local.d/toolbox-services.stop
+  # The newest note for a service is the one that counts
+  sudo sed -i "/^[+-]$name\$/d" "$RUNIT_PENDING" 2>/dev/null
+  echo "$line" | sudo tee -a "$RUNIT_PENDING" >/dev/null
+}
+
+# s6 compiles its services into a database: commit the set, and switch the
+# running system to it. That starts and stops nothing by itself.
+s6_apply() {
+  sudo s6 set commit >/dev/null || return 1
+  [[ ! -e /run/s6-rc ]] || sudo s6 live install >/dev/null
+}
+# True when s6 service $1 is enabled in the current set ("sddm" is sddm-srv + sddm-log)
+s6_enabled() { sudo s6 set status "$1" 2>/dev/null | grep -q '/active$'; }
+
+# True when service $1 is set to start at boot
+svc_at_boot_p() {
+  case $INIT in
+    dinit)  [[ -e /etc/dinit.d/boot.d/$1 || -L /etc/dinit.d/boot.d/$1 ]] ;;
+    openrc) compgen -G "/etc/runlevels/*/$1" >/dev/null ;;
+    runit)
+      if grep -qx -- "+$1" "$RUNIT_PENDING" 2>/dev/null; then return 0; fi
+      if grep -qx -- "-$1" "$RUNIT_PENDING" 2>/dev/null; then return 1; fi
+      [[ -L /etc/runit/runsvdir/default/$1 ]] ;;
+    s6)     s6_enabled "$1" ;;
+    *)      return 1 ;;
+  esac
+}
+
+# svc_at_boot NAME... : start at boot, without starting anything now. Takes
+# effect on reboot.
+svc_at_boot() {
+  local s changed=
+  for s; do
+    svc_at_boot_p "$s" && continue
+    case $INIT in
+      dinit)  sudo ln -sfn "../$s" "/etc/dinit.d/boot.d/$s" ;;
+      openrc) sudo rc-update add "$s" default >/dev/null ;;
+      runit)
+        if runit_live; then runit_pending "+$s"
+        else sudo ln -sfn "/etc/runit/sv/$s" "/etc/runit/runsvdir/default/$s"; fi ;;
+      s6)     sudo s6 set enable "$s" >/dev/null && changed=1 ;;
+    esac
   done
+  [[ -z $changed ]] || s6_apply
+  return 0
+}
+
+# svc_not_at_boot NAME... : no longer start at boot; one that is running is
+# left running until then.
+svc_not_at_boot() {
+  local s changed= link
+  for s; do
+    [[ -n $s ]] || continue
+    case $INIT in
+      dinit)  sudo rm -f "/etc/dinit.d/boot.d/$s" ;;
+      openrc)
+        for link in /etc/runlevels/*/"$s"; do
+          [[ -L $link ]] || continue
+          # rc-update wants the script; a removed package's link is just a link
+          sudo rc-update del "$s" "$(basename "${link%/*}")" &>/dev/null || sudo unlink "$link"
+        done ;;
+      runit)
+        if [[ -L /etc/runit/runsvdir/default/$s ]] && runit_live; then
+          grep -qx -- "-$s" "$RUNIT_PENDING" 2>/dev/null || runit_pending "-$s"
+        else
+          sudo rm -f "/etc/runit/runsvdir/default/$s"
+          sudo sed -i "/^+$s\$/d" "$RUNIT_PENDING" 2>/dev/null
+        fi ;;
+      s6)     s6_enabled "$s" && sudo s6 set disable "$s" >/dev/null && changed=1 ;;
+    esac
+  done
+  [[ -z $changed ]] || s6_apply
+  return 0
+}
+
+# Enable (start at boot) and start a system service, if not already
+enable_svc() {
+  local svc i
+  for svc; do
+    case $INIT in
+      dinit)
+        [[ -e /etc/dinit.d/boot.d/$svc ]] || sudo dinitctl enable "$svc"
+        sudo dinitctl is-started "$svc" &>/dev/null || sudo dinitctl start "$svc" ;;
+      openrc)
+        svc_at_boot_p "$svc" || sudo rc-update add "$svc" default >/dev/null
+        sudo rc-service "$svc" status &>/dev/null || sudo rc-service "$svc" start ;;
+      runit)
+        # The link is the switch: runsvdir starts what it finds within 5 seconds
+        sudo sed -i "/^[+-]$svc\$/d" "$RUNIT_PENDING" 2>/dev/null
+        [[ -L /etc/runit/runsvdir/default/$svc ]] \
+          || sudo ln -sfn "/etc/runit/sv/$svc" "/etc/runit/runsvdir/default/$svc"
+        if runit_live; then
+          for (( i = 0; i < 70; i++ )); do
+            sudo sv status "$svc" &>/dev/null && break
+            sleep 0.1
+          done
+          sudo sv up "$svc" >/dev/null || true
+        fi ;;
+      s6)
+        if ! s6_enabled "$svc"; then sudo s6 set enable "$svc" >/dev/null && s6_apply; fi
+        [[ ! -e /run/s6-rc ]] || sudo s6 live start "$svc" >/dev/null ;;
+    esac
+  done
+}
+
+# svc_define NAME process|oneshot COMMAND [--stop CMD] [--need SVC]...
+#            [--want SVC]... [--before SVC] [--log FILE] <<'EOF' dinit service EOF
+# A service the toolbox supplies itself, for whichever init runs here. "process"
+# is a daemon kept running; "oneshot" runs COMMAND at boot and --stop's at
+# shutdown. --need must be up first, --want only goes first when it is there.
+# dinit takes its service file as written (stdin); the others are built from
+# the arguments. --before only orders anything on dinit and OpenRC, and --log
+# is for inits that would put the output on the console (the rest log it).
+svc_define() {
+  local name=$1 kind=$2 cmd=$3 stop= before= log= s d changed=
+  local needs=() wants=()
+  shift 3
+  while (( $# )); do
+    case $1 in
+      --stop) stop=$2 ;; --before) before=$2 ;; --log) log=$2 ;;
+      --need) needs+=("$2") ;; --want) wants+=("$2") ;;
+    esac
+    shift 2
+  done
+  case $INIT in
+    dinit) put_file --sudo "/etc/dinit.d/$name" || true ;;
+    openrc)
+      {
+        printf '#!/usr/bin/openrc-run\n# Written by the Artix Linux Toolbox\n\n'
+        if [[ $kind == process ]]; then
+          printf 'supervisor=supervise-daemon\ncommand="%s"\n' "${cmd%% *}"
+          [[ $cmd != *" "* ]] || printf 'command_args="%s"\n' "${cmd#* }"
+          [[ -z $log ]] || printf 'output_log="%s"\nerror_log="%s"\n' "$log" "$log"
+        else
+          printf 'start() {\n    ebegin "Starting %s"\n    %s\n    eend $?\n}\n' "$name" "$cmd"
+          [[ -z $stop ]] || printf '\nstop() {\n    ebegin "Stopping %s"\n    %s\n    eend $?\n}\n' "$name" "$stop"
+        fi
+        printf '\ndepend() {\n'
+        (( ${#needs[@]} )) && printf '    need %s\n' "${needs[*]}"
+        (( ${#wants[@]} )) && printf '    use %s\n' "${wants[*]}"
+        [[ -z $before ]] || printf '    before %s\n' "$before"
+        # (a depend() with nothing in it is a syntax error)
+        printf '    after localmount\n}\n'
+      } | put_file --sudo "/etc/init.d/$name" 755 || true ;;
+    runit)
+      {
+        printf '#!/bin/sh\n# Written by the Artix Linux Toolbox\n'
+        for s in "${needs[@]}"; do printf 'sv check %s >/dev/null || exit 1\n' "$s"; done
+        if [[ $kind == process ]]; then
+          printf 'exec %s %s2>&1\n' "$cmd" "${log:+>>$log }"
+        else
+          printf '%s\nexec chpst -b %s pause\n' "$cmd" "$name"
+        fi
+      } | put_file --sudo "/etc/runit/sv/$name/run" 755 || true
+      [[ -z $stop ]] || printf '#!/bin/sh\nexec %s\n' "$stop" | put_file --sudo "/etc/runit/sv/$name/finish" 755 || true ;;
+    s6)
+      d=/etc/s6/sv/$name
+      if [[ $kind == process ]]; then
+        echo longrun | put_file --sudo "$d/type" && changed=1
+        printf '#!/bin/execlineb -P\n%sfdmove -c 2 1\n%s\n' "${log:+redirfd -a 1 $log }" "$cmd" \
+          | put_file --sudo "$d/run" 755 && changed=1
+      else
+        echo oneshot | put_file --sudo "$d/type" && changed=1
+        echo "$cmd" | put_file --sudo "$d/up" && changed=1
+        if [[ -n $stop ]]; then echo "$stop" | put_file --sudo "$d/down" && changed=1; fi
+      fi
+      # A dependency that isn't there stops the whole database from compiling
+      for s in "${needs[@]}" "${wants[@]}"; do
+        svc_exists "$s" || continue
+        [[ -e $d/dependencies.d/$s ]] || { sudo install -D -m 644 /dev/null "$d/dependencies.d/$s"; changed=1; }
+      done
+      # Show the new service to s6's repository, and to the running system
+      [[ -z $changed ]] || { sudo s6 repository sync >/dev/null && s6_apply; } ;;
+  esac
+  return 0
+}
+
+# svc_undefine NAME... : take out services svc_define wrote (and their boot links)
+svc_undefine() {
+  local s changed=
+  for s; do
+    [[ -n $s ]] || continue
+    case $INIT in
+      dinit)  sudo rm -f "/etc/dinit.d/$s" "/etc/dinit.d/boot.d/$s" ;;
+      openrc) [[ -e /etc/init.d/$s ]] || continue
+              svc_not_at_boot "$s"; sudo rm -f "/etc/init.d/$s" ;;
+      runit)  [[ -d /etc/runit/sv/$s ]] || continue
+              sudo rm -f "/etc/runit/runsvdir/default/$s"; sudo rm -rf "/etc/runit/sv/$s"
+              sudo sed -i "/^[+-]$s\$/d" "$RUNIT_PENDING" 2>/dev/null ;;
+      s6)     [[ -d /etc/s6/sv/$s ]] || continue
+              s6_enabled "$s" && sudo s6 set disable "$s" >/dev/null
+              sudo rm -rf "/etc/s6/sv/$s"; changed=1 ;;
+    esac
+  done
+  [[ -z $changed ]] || { sudo s6 repository sync >/dev/null && s6_apply; }
+  return 0
 }
 
 # Add $USER to each group that exists and they're not already in
@@ -281,13 +555,18 @@ in_desktop() { [[ "${XDG_CURRENT_DESKTOP:-}" == *"$1"* ]]; }
 # Back up ~/.config once, before a new desktop writes its own settings
 backup_config() { [[ -d ~/.config.$1 ]] || cp -a ~/.config ~/.config."$1"; }
 
-# The *-dinit display manager packages conflict with one another, so the old
-# one has to go before the new one can install. A failed switch must never
-# leave the machine booting to no login screen, so:
+# An init's display manager service packages conflict with one another (s6's
+# don't), so the old one has to go before the new one can install. A failed
+# switch must never leave the machine booting to no login screen, so:
 #   dm_fetch   downloads the new one first, while the old is still installed
 #              (-w leaves the conflict alone); the swap then needs no network
 #   dm_remove  notes what it took out and which login screens were set to start
 #   dm_restore puts that back if the new one still fails to install
+# Neither stops the login screen that is running: every init keeps a started
+# service going once its package's files are gone, except s6, where removing
+# one recompiles the service database and stops it. There the old package
+# stays (nothing conflicts) and goes later, with the rest of the old desktop.
+DM_SERVICES=(sddm gdm greetd cosmic-greeter-daemon)
 dm_fetch() {
   pacman -Q "$@" &>/dev/null && return 0
   sudo pacman -Sw --noconfirm "$@" && return 0
@@ -298,19 +577,20 @@ DM_REMOVED=() DM_LINKS=()
 dm_remove() {
   local p s
   DM_REMOVED=() DM_LINKS=()
-  for s in sddm gdm greetd cosmic-greeter-daemon; do
-    [[ -L /etc/dinit.d/boot.d/$s ]] && DM_LINKS+=("$s")
+  for s in "${DM_SERVICES[@]}"; do
+    svc_at_boot_p "$s" && DM_LINKS+=("$s")
   done
+  [[ $INIT != s6 ]] || return 0
   for p; do
     pacman -Q "$p" &>/dev/null && sudo pacman -Rdd --noconfirm "$p" && DM_REMOVED+=("$p")
   done
   return 0
 }
-# dm_restore NEW-PKG: NEW-PKG (a *-dinit package) didn't make it; undo dm_remove
+# dm_restore NEW-PKG: NEW-PKG (a service package) didn't make it; undo dm_remove
 dm_restore() {
   local p s f
   ((${#DM_REMOVED[@]})) || return 0
-  pacman -Q "$1" &>/dev/null && sudo pacman -Rdd --noconfirm "$1"
+  [[ -n $1 ]] && pacman -Q "$1" &>/dev/null && sudo pacman -Rdd --noconfirm "$1"
   for p in "${DM_REMOVED[@]}"; do
     sudo pacman -S --needed --noconfirm "$p" && continue
     # No network: the copy pacman kept when it was first installed
@@ -318,7 +598,7 @@ dm_restore() {
     [[ -n $f ]] && sudo pacman -U --noconfirm "$f"
   done
   for s in "${DM_LINKS[@]}"; do
-    [[ -e /etc/dinit.d/$s ]] && sudo ln -sfn "../$s" "/etc/dinit.d/boot.d/$s"
+    svc_exists "$s" && svc_at_boot "$s"
   done
   if pacman -Q "${DM_REMOVED[@]}" &>/dev/null; then
     echo "put back the login screen that was there before (${DM_REMOVED[*]})"
@@ -328,11 +608,20 @@ dm_restore() {
   DM_REMOVED=() DM_LINKS=()
 }
 
-# Start greetd at boot through a boot.d link (not "dinitctl enable", which would
-# start it now, in the middle of your session). Takes effect on reboot.
+# dm_at_boot SERVICE... : these, and no other login screen, start at boot. Set
+# for the next boot only (not "dinitctl enable" and the like, which start the
+# service now and take the screen from the desktop this is running in).
+dm_at_boot() {
+  local s
+  for s in "${DM_SERVICES[@]}"; do
+    [[ " $* " == *" $s "* ]] || svc_not_at_boot "$s"
+  done
+  svc_at_boot "$@"
+}
+
+# Start greetd at boot
 greetd_at_boot() {
-  sudo rm -f /etc/dinit.d/boot.d/sddm /etc/dinit.d/boot.d/gdm
-  [[ -L /etc/dinit.d/boot.d/greetd ]] || sudo ln -sfn ../greetd /etc/dinit.d/boot.d/greetd
+  dm_at_boot greetd "$@"
   # Old name of the per-user service starter; userspawn replaced it and the
   # leftover link makes dinit warn at every boot
   [[ -L /etc/dinit.d/boot.d/dinit-user-spawn && ! -e /etc/dinit.d/boot.d/dinit-user-spawn ]] \
@@ -340,11 +629,10 @@ greetd_at_boot() {
   return 0
 }
 
-# Start GDM at boot, the same way (a boot.d link, effective on reboot)
-gdm_at_boot() {
-  sudo rm -f /etc/dinit.d/boot.d/sddm /etc/dinit.d/boot.d/greetd /etc/dinit.d/boot.d/cosmic-greeter-daemon
-  [[ -L /etc/dinit.d/boot.d/gdm ]] || sudo ln -sfn ../gdm /etc/dinit.d/boot.d/gdm
-  return 0
+# Artix has no greetd service for s6, so the toolbox supplies it there
+greetd_service() {
+  [[ $INIT == s6 ]] || return 0
+  svc_define greetd process /usr/bin/greetd --need dbus --need logind < /dev/null
 }
 
 # The gnome-artix pacman repo: gnome-session-sysvinit built to work with GDM,
@@ -438,6 +726,47 @@ greetd_pam_keyring() {
     }' "$pam.bak" | sudo tee "$pam" >/dev/null
 }
 
+# Sound without user services. dinit starts PipeWire from the user's own dinit
+# (userspawn or turnstile). The other inits have nothing that does: Artix's
+# artix-pipewire-launcher is meant to be put in the desktop's autostart on
+# runit and s6, and refuses to run on OpenRC. So one autostart entry for every
+# desktop starts PipeWire, its PulseAudio side and WirePlumber inside the login
+# session, after the session bus is up. Left out when something else is already
+# set to start PipeWire (the launcher in an autostart entry, or OpenRC user
+# services), and under GNOME, whose session leader starts them itself.
+session_audio() {
+  local d
+  for d in /etc/xdg/autostart "${XDG_CONFIG_HOME:-$HOME/.config}/autostart"; do
+    grep -qs artix-pipewire-launcher "$d"/*.desktop && return 0
+  done
+  [[ -e ${XDG_CONFIG_HOME:-$HOME/.config}/rc/runlevels/default/pipewire ]] && return 0
+  pkg_install pipewire pipewire-pulse wireplumber || return 0
+  put_file --sudo /usr/local/lib/session-audio 755 <<'EOF' || true
+#!/bin/sh
+# Start PipeWire for this login session (see artix-toolbox.sh, session_audio).
+# Does nothing when it is already running.
+pgrep -u "$(id -u)" -x pipewire >/dev/null && exit 0
+pipewire >/dev/null 2>&1 &
+pipewire -c pipewire-pulse.conf >/dev/null 2>&1 &
+# WirePlumber needs PipeWire's socket
+i=0
+while [ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pipewire-0" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+pgrep -u "$(id -u)" -x wireplumber >/dev/null || wireplumber >/dev/null 2>&1 &
+exit 0
+EOF
+  put_file --sudo /etc/xdg/autostart/session-audio.desktop <<'EOF' || true
+[Desktop Entry]
+Type=Application
+Name=PipeWire
+Comment=Sound for this login session
+Exec=/usr/local/lib/session-audio
+NoDisplay=true
+NotShowIn=GNOME;
+X-KDE-autostart-phase=1
+EOF
+  return 0
+}
+
 # One session bus at $XDG_RUNTIME_DIR/bus, shared by the desktop, pipewire /
 # wireplumber and gnome-keyring's org.freedesktop.secrets, instead of a second,
 # private one that can't see pipewire or the keyring. COSMIC's start-cosmic and
@@ -495,6 +824,11 @@ if [ -z "$GDMSESSION" ] && [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -n "$XDG_RUNT
 fi
 EOF
 
+  if [[ $INIT != dinit ]]; then
+    session_audio
+    [[ -n $changed ]] && note "Session bus moved into the login session: log out and back in for it to take effect."
+    return 0
+  fi
   put_file --sudo /usr/local/lib/wait-session-bus 755 <<'EOF' && changed=1
 #!/bin/sh
 # User dinit "dbus" service (see artix-toolbox.sh): the login session starts the
@@ -551,7 +885,7 @@ remove_kde() {
 
   kde_pkgs=$( { pacman -Qqg plasma kde-applications 2>/dev/null; \
     printf '%s\n' kwallet artix-plasma-splash artix-sddm-theme kaccounts-providers kaccounts-integration \
-      kio-gdrive kdialog kdoctools kwayland-integration sddm sddm-dinit powerdevil print-manager \
+      kio-gdrive kdialog kdoctools kwayland-integration sddm $(svc_pkg_any sddm) powerdevil print-manager \
       spectacle partitionmanager transmission-qt akonadi kdepim-runtime akonadi-calendar; } | sort -u | while read -r p; do pacman -Q "$p" &>/dev/null && echo "$p"; done )
   # -c (cascade): KDE libraries outside these lists (kio, libkgapi, pimcommon,
   # purpose...) depend on kwallet/plasma-activities/kaccounts, and without it
@@ -611,7 +945,7 @@ remove_gnome() {
   keep=$(IFS='|'; echo "$*")
   pkgs=$( { pacman -Sgq gnome gnome-extra 2>/dev/null; printf '%s\n' gnome-session-sysvinit gnome-shell \
       mutter gnome-shell-extensions gnome-tweaks gnome-browser-connector extension-manager esettingsd \
-      greetd-tuigreet greetd-regreet sway gdm gdm-dinit gdm-artix-support; } | sort -u | grep -vxE "${keep:-^$}" )
+      greetd-tuigreet greetd-regreet sway gdm $(svc_pkg_any gdm) gdm-artix-support; } | sort -u | grep -vxE "${keep:-^$}" )
   if ! remove_set $pkgs; then
     echo "warning: GNOME package removal failed; check pacman output above" >&2
     return 1
@@ -674,7 +1008,8 @@ remove_snappea() {
 # use once COSMIC's packages are gone; ~/.config.pre-* still has the config.
 purge_cosmic_files() {
   local f
-  sudo rm -f /etc/dinit.d/cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon \
+  svc_undefine cosmic-greeter-daemon
+  sudo rm -f /var/log/cosmic-greeter-daemon.log \
     /var/log/dinit/cosmic-greeter-daemon.log /etc/profile.d/cosmic-session-log.sh \
     /etc/greetd/cosmic-greeter.toml.pacsave
   # cosmic-greeter's system account and home (pacman leaves sysusers accounts)
@@ -901,12 +1236,13 @@ task_cosmic_desktop() {
 
 task cosmic_greeter cosmic "Login screen: greetd + cosmic-greeter on VT 7"
 task_cosmic_greeter() {
-  dm_fetch greetd greetd-dinit cosmic-greeter || return 2
-  dm_remove sddm-dinit gdm-dinit
-  pkg_install greetd greetd-dinit cosmic-greeter
-  if [[ ! -f /etc/dinit.d/greetd ]]; then
-    echo "ERROR: greetd-dinit did not install." >&2
-    dm_restore greetd-dinit
+  dm_fetch greetd $(svc_pkg greetd) cosmic-greeter || return 2
+  dm_remove $(svc_pkg sddm gdm)
+  pkg_install greetd $(svc_pkg greetd) cosmic-greeter
+  greetd_service
+  if ! svc_exists greetd; then
+    echo "ERROR: greetd-$INIT did not install." >&2
+    dm_restore "$(svc_pkg greetd)"
     return 2
   fi
   if ! grep -q 'cosmic-greeter-start' /etc/greetd/config.toml 2>/dev/null; then
@@ -915,11 +1251,12 @@ task_cosmic_greeter() {
   fi
   grep -q '^vt = 7$' /etc/greetd/config.toml || sudo sed -i 's/^vt = .*/vt = 7/' /etc/greetd/config.toml
 
-  # COSMIC's login helper has no dinit service, so add one. Its output goes to
+  # COSMIC's login helper comes with no service, so add one. Its output goes to
   # a log file: without one dinit prints it on the console, so its "failed to
   # connect to journald" (no systemd) showed on screen before the login screen.
   # Started before greetd so the greeter doesn't wait for it.
-  put_file --sudo /etc/dinit.d/cosmic-greeter-daemon <<'EOF'
+  svc_define cosmic-greeter-daemon process /usr/bin/cosmic-greeter-daemon --need dbus --before greetd \
+    --log /var/log/cosmic-greeter-daemon.log <<'EOF'
 type = process
 command = /usr/bin/cosmic-greeter-daemon
 depends-on = dbus
@@ -943,9 +1280,7 @@ case "${BASH_EXECUTION_STRING:-}" in
 esac
 EOF
 
-  greetd_at_boot
-  [[ -L /etc/dinit.d/boot.d/cosmic-greeter-daemon ]] \
-    || sudo ln -sfn ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
+  greetd_at_boot cosmic-greeter-daemon
 }
 
 task cosmic_polkit cosmic "Password prompts: polkit helper link for cosmic-osd"
@@ -1317,19 +1652,18 @@ task plasma_sddm plasma "Login screen: SDDM (takes over from greetd)"
 task_plasma_sddm() {
   # Install explicitly instead of relying on the ISO, and take over from greetd
   # if COSMIC or GNOME was set up before (only one display manager can own the VT).
-  dm_fetch sddm sddm-dinit || return 2
-  dm_remove greetd-dinit gdm-dinit
-  pkg_install sddm sddm-dinit
-  if [[ ! -f /etc/dinit.d/sddm ]]; then
-    echo "ERROR: sddm-dinit did not install." >&2
-    dm_restore sddm-dinit
+  dm_fetch sddm $(svc_pkg sddm) || return 2
+  dm_remove $(svc_pkg greetd gdm)
+  pkg_install sddm $(svc_pkg sddm)
+  if ! svc_exists sddm; then
+    echo "ERROR: sddm-$INIT did not install." >&2
+    dm_restore "$(svc_pkg sddm)"
     return 2
   fi
-  # A boot.d link, not "dinitctl enable": that also starts SDDM right now, and
-  # it takes the screen from the desktop this is running in, mid-run. The link
+  # Set for the next boot, not started now: starting SDDM right now
+  # takes the screen from the desktop this is running in, mid-run. It
   # takes effect on reboot.
-  sudo rm -f /etc/dinit.d/boot.d/greetd /etc/dinit.d/boot.d/cosmic-greeter-daemon /etc/dinit.d/boot.d/gdm
-  [[ -L /etc/dinit.d/boot.d/sddm ]] || sudo ln -sfn ../sddm /etc/dinit.d/boot.d/sddm
+  dm_at_boot sddm
 }
 
 task plasma_desktop plasma "Install Plasma and its everyday apps"
@@ -1367,7 +1701,7 @@ task_plasma_pim() {
 task plasma_session_bus plasma "One session bus for Plasma and PipeWire (sound, volume widget)"
 task_plasma_session_bus() {
   # Without it Plasma starts a private bus (plasma-dbus-run-session-if-needed),
-  # and pipewire and wireplumber, started by user dinit, get none: they start
+  # and pipewire and wireplumber, started outside it, get none: they start
   # late, without portals, media keys or realtime scheduling, and the volume
   # widget can lose them ("Connection to the Sound Service Lost"). SDDM's
   # session script runs a login shell, so the profile.d hook starts the bus in
@@ -1424,7 +1758,7 @@ task_plasma_remove_cosmic() {
   fi
   local cosmic_pkgs p
   cosmic_pkgs=$( { pacman -Qqg cosmic 2>/dev/null; pacman -Qq | grep -E '^cosmic-|^xdg-desktop-portal-cosmic$'; \
-    printf '%s\n' cosmic-session cosmic-greeter greetd greetd-agreety greetd-dinit pop-launcher \
+    printf '%s\n' cosmic-session cosmic-greeter greetd greetd-agreety $(svc_pkg_any greetd) pop-launcher \
       xdg-desktop-portal-cosmic cosmic-applet-network-plus gnome-keyring seahorse; } \
     | sort -u | while read -r p; do pacman -Q "$p" &>/dev/null && echo "$p"; done )
   if [[ -n $cosmic_pkgs ]]; then
@@ -1443,6 +1777,7 @@ task_plasma_remove_cosmic() {
   # COSMIC packages left
   if ! have_pkg greetd; then
     sudo rm -rf /etc/greetd /var/lib/greetd /var/log/dinit/greetd.log
+    [[ $INIT != s6 ]] || svc_undefine greetd
     getent passwd greeter >/dev/null && sudo userdel greeter
     getent group greeter >/dev/null && sudo groupdel greeter
   fi
@@ -1514,35 +1849,35 @@ task_gnome_esettingsd() {
 task gnome_greeter gnome "Login screen: GDM"
 task_gnome_greeter() {
   gnome_artix_repo || return 2
-  dm_fetch gdm gdm-dinit gdm-artix-support || return 2
-  dm_remove sddm-dinit greetd-dinit
+  dm_fetch gdm $(svc_pkg gdm) gdm-artix-support || return 2
+  dm_remove $(svc_pkg sddm greetd)
   # gdm-artix-support creates the gdm-greeter account GDM's login screen runs
   # as, sets up GDM's PAM stacks, and pulls in the session leader.
-  pkg_install gdm gdm-dinit gdm-artix-support
-  if [[ ! -f /etc/dinit.d/gdm || ! -x /usr/lib/gnome-session-init-worker ]] || ! id gdm-greeter &>/dev/null; then
-    echo "ERROR: gdm, gdm-dinit or gdm-artix-support did not install." >&2
-    dm_restore gdm-dinit
+  pkg_install gdm $(svc_pkg gdm) gdm-artix-support
+  if ! svc_exists gdm || [[ ! -x /usr/lib/gnome-session-init-worker ]] || ! id gdm-greeter &>/dev/null; then
+    echo "ERROR: gdm, gdm-$INIT or gdm-artix-support did not install." >&2
+    dm_restore "$(svc_pkg gdm)"
     return 2
   fi
   if [[ $(pacman -Qi gnome-session-sysvinit 2>/dev/null | sed -n 's/^Conflicts With *: *//p') == *gdm* ]]; then
     echo "ERROR: gnome-session-sysvinit is galaxy's build, which conflicts with GDM; [gnome-artix] must be above [system] in /etc/pacman.conf." >&2
-    dm_restore gdm-dinit
+    dm_restore "$(svc_pkg gdm)"
     return 2
   fi
-  gdm_at_boot
+  dm_at_boot gdm
 }
 
 task gnome_greeter_greetd gnome "Login screen: greetd + regreet in place of GDM (fallback)" off
 task_gnome_greeter_greetd() {
-  dm_fetch greetd greetd-dinit sway greetd-regreet || return 2
-  dm_remove sddm-dinit gdm-dinit
-  sudo rm -f /etc/dinit.d/boot.d/gdm
+  dm_fetch greetd $(svc_pkg greetd) sway greetd-regreet || return 2
+  dm_remove $(svc_pkg sddm gdm)
   # regreet needs a Wayland compositor to run in: a minimal sway that exits once
   # you've logged in. libseat gets the seat from elogind, so no seatd service.
-  pkg_install greetd greetd-dinit sway greetd-regreet
-  if [[ ! -f /etc/dinit.d/greetd ]] || ! command -v regreet &>/dev/null || ! command -v sway &>/dev/null; then
-    echo "ERROR: greetd-dinit, sway or regreet did not install." >&2
-    dm_restore greetd-dinit
+  pkg_install greetd $(svc_pkg greetd) sway greetd-regreet
+  greetd_service
+  if ! svc_exists greetd || ! command -v regreet &>/dev/null || ! command -v sway &>/dev/null; then
+    echo "ERROR: greetd-$INIT, sway or regreet did not install." >&2
+    dm_restore "$(svc_pkg greetd)"
     return 2
   fi
   # regreet's log, and where it remembers the last user and session. Its
@@ -1571,7 +1906,6 @@ user = "greeter"
 EOF
   fi
   # Swap SDDM / GDM / COSMIC's greeter for greetd + regreet at boot
-  sudo rm -f /etc/dinit.d/boot.d/cosmic-greeter-daemon
   greetd_at_boot
 }
 
@@ -1693,13 +2027,13 @@ task_haul() {
 
 task power general "Power profiles (power-profiles-daemon, TLP)"
 task_power() {
-  pkg_install tlp power-profiles-daemon power-profiles-daemon-dinit
+  pkg_install tlp power-profiles-daemon $(svc_pkg power-profiles-daemon)
   enable_svc power-profiles-daemon
 }
 
 task backlight general "Remember screen brightness across reboots"
 task_backlight() {
-  # dinit has no systemd-backlight equivalent and the desktops don't restore
+  # Nothing here does what systemd-backlight does and the desktops don't restore
   # it, so the panel comes up at the firmware default every boot. Save at
   # shutdown, restore at boot, never below 5% so the screen can't come up black.
   sudo install -d /var/lib/backlight
@@ -1723,19 +2057,25 @@ for dev in /sys/class/backlight/*; do
 done
 exit 0
 EOF
-  put_file --sudo /etc/dinit.d/backlight <<'EOF'
+  svc_define backlight oneshot "/usr/local/lib/backlight-state restore" --stop "/usr/local/lib/backlight-state save" <<'EOF'
 type         = scripted
 command      = /usr/local/lib/backlight-state restore
 stop-command = /usr/local/lib/backlight-state save
 EOF
   # Seed with the current level the first time only
   compgen -G '/var/lib/backlight/*' >/dev/null || sudo /usr/local/lib/backlight-state save
-  [[ -e /etc/dinit.d/boot.d/backlight ]] || sudo dinitctl enable backlight
+  enable_svc backlight
 }
 
 task ufw general "UFW firewall, on at boot"
 task_ufw() {
-  pkg_install ufw ufw-dinit
+  pkg_install ufw $(svc_pkg ufw)
+  # dinit's and s6's services turn the firewall on themselves. OpenRC's and
+  # runit's only load it once "ufw enable" has been run, and OpenRC's fails to
+  # start until then.
+  case $INIT in openrc | runit)
+    sudo grep -qx 'ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null || sudo ufw --force enable >/dev/null || return 1 ;;
+  esac
   enable_svc ufw
 }
 
@@ -1751,11 +2091,11 @@ for tty in /dev/tty1 /dev/tty2 /dev/tty3 /dev/tty4 /dev/tty5 /dev/tty6 /dev/tty7
 done
 exit 0
 EOF
-  put_file --sudo /etc/dinit.d/numlock <<'EOF'
+  svc_define numlock oneshot /usr/local/lib/numlock-on <<'EOF'
 type    = scripted
 command = /usr/local/lib/numlock-on
 EOF
-  [[ -e /etc/dinit.d/boot.d/numlock ]] || sudo dinitctl enable numlock
+  enable_svc numlock
 
   # COSMIC: cosmic-comp defaults to off. The system-wide default covers the
   # login screen (the greeter runs its own cosmic-comp) and new users; the
@@ -1813,7 +2153,7 @@ task_wget() { pkg_install wget; }
 
 task kvm general "Basic VM support: KVM/QEMU, libvirt, virt-manager, GNOME Boxes"
 task_kvm() {
-  pkg_install spice-gtk spice-vdagent virt-manager gnome-boxes libvirt libvirt-dinit
+  pkg_install spice-gtk spice-vdagent virt-manager gnome-boxes libvirt $(svc_pkg libvirt)
   enable_svc virtlogd libvirtd
   add_groups kvm libvirt wheel storage
 }
@@ -1844,8 +2184,8 @@ task_printing() {
   # when a USB printer is plugged in. cups-browsed (AUR) creates the permanent
   # queues Mint shows in the printer list.
   pkg_install \
-    cups cups-dinit cups-filters ghostscript \
-    avahi avahi-dinit nss-mdns \
+    cups $(svc_pkg cups) cups-filters ghostscript \
+    avahi $(svc_pkg avahi) nss-mdns \
     cups-pk-helper \
     ipp-usb
   enable_svc avahi-daemon cupsd
@@ -1853,7 +2193,7 @@ task_printing() {
   add_groups lp
 
   have_pkg cups-browsed-git || aur_install cups-browsed-git || return 1
-  put_file --sudo /etc/dinit.d/cups-browsed <<'EOF'
+  svc_define cups-browsed process /usr/bin/cups-browsed --need cupsd --want avahi-daemon <<'EOF'
 type            = process
 command         = /usr/bin/cups-browsed
 depends-on      = cupsd
@@ -1869,7 +2209,7 @@ EOF
 
 task syncthing general "Syncthing and SyncThingy tray app"
 task_syncthing() {
-  pkg_install syncthing-dinit syncthing && flatpak_install com.github.zocker_160.SyncThingy
+  pkg_install $(svc_pkg syncthing) syncthing && flatpak_install com.github.zocker_160.SyncThingy
 }
 
 task appimagetool general "appimagetool (build AppImages)"
@@ -1925,9 +2265,23 @@ task_rclone() { pkg_install rclone; }
 task ollama general "Ollama local AI, Vulkan + iGPU, as a user service"
 task_ollama() {
   # Vulkan plus the iGPU flag: Ollama finds an AMD iGPU (e.g. 780M) and skips it
-  # unless both are set. User dinit reads ~/.config/dinit.d before
+  # unless both are set. On dinit: user dinit reads ~/.config/dinit.d before
   # /etc/dinit.d/user, so both copies are installed.
   command -v ollama >/dev/null || curl -fsSL https://ollama.com/install.sh | sh || return 1
+
+  # Only dinit has per-user services here. On the other inits it starts with
+  # your desktop session instead.
+  if [[ $INIT != dinit ]]; then
+    put_file "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/ollama.desktop" <<'EOF' || true
+[Desktop Entry]
+Type=Application
+Name=Ollama
+Comment=Local AI server
+Exec=/usr/bin/env OLLAMA_VULKAN=1 OLLAMA_IGPU_ENABLE=1 /usr/local/bin/ollama serve
+NoDisplay=true
+EOF
+    return 0
+  fi
 
   local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/dinit.d" changed= dest
   mkdir -p "$cfg/boot.d"
@@ -2886,7 +3240,7 @@ check_selection() {
 # Terminal UI (whiptail, or dialog)
 # =============================================================================
 UI=
-BACKTITLE="$TOOLBOX_NAME $TOOLBOX_VERSION  --  Artix + dinit setup"
+BACKTITLE="$TOOLBOX_NAME $TOOLBOX_VERSION  --  Artix + ${INIT_NAME[${INIT:-dinit}]} setup"
 # Green-phosphor terminal look for whiptail (no blue: many terminal themes
 # draw it as a washed-out light blue)
 export NEWT_COLORS='
@@ -3043,7 +3397,7 @@ ui_main() {
     [[ $DESKTOP == gnome ]] && ext_item=(extensions "GNOME extensions     [$(selected_extensions | wc -l) picked]")
     ui_size
     choice=$(ui "Main menu" --menu \
-"Set up this Artix + dinit machine. Pick a section, then Review and apply.
+"Set up this Artix + ${INIT_NAME[${INIT:-dinit}]} machine. Pick a section, then Review and apply.
 Nothing changes until you apply." "$UI_H" "$UI_W" "$UI_L" \
       desktop "Desktop migration    [${dname:-no change}]" \
       general "General setup        [$(count_selected general) of $(section_tasks general | wc -l) selected]" \
@@ -3059,7 +3413,7 @@ Nothing changes until you apply." "$UI_H" "$UI_W" "$UI_L" \
       about)   ui "About" --msgbox \
 "$TOOLBOX_NAME $TOOLBOX_VERSION
 
-Moves an Artix Linux (dinit) install between COSMIC, KDE Plasma and GNOME, and
+Moves an Artix Linux install (dinit, OpenRC, runit or s6) between COSMIC, KDE Plasma and GNOME, and
 sets up apps, services and fixes. Every task is safe to run again: what's
 already done is left alone.
 
@@ -3184,7 +3538,11 @@ queue_finish() {
   cat > "$dir/finish" <<EOF
 #!/bin/bash
 # Written by the $TOOLBOX_NAME: finishes the move to ${DESKTOP_NAME[$d]}.
-# Runs once, from the autostart entry, at your first login there.
+# Runs once, from the autostart entry, at your first login there. Only one at
+# a time: it has been started twice at a first GNOME login, and that
+# had two runs fighting over pacman's lock, with one of them failing.
+exec 9> '$dir/lock'
+flock -n 9 || exit 0
 rm -f '$(finish_autostart)'
 echo 'Finishing the move to ${DESKTOP_NAME[$d]}: removing the old desktop and the steps that needed this one.'
 echo
@@ -3212,11 +3570,15 @@ done
 EOF
   chmod 755 "$launch"
 
+  # Quoted only when it has to be: cosmic-session takes a quoted Exec as a
+  # program whose name starts with a quote, and starts nothing
+  local exec_line=$launch
+  [[ $launch =~ ^[A-Za-z0-9_.\/@%+-]+$ ]] || exec_line="\"$launch\""
   cat > "$(finish_autostart)" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Finish moving to ${DESKTOP_NAME[$d]} ($TOOLBOX_NAME)
-Exec="$launch"
+Exec=$exec_line
 OnlyShowIn=${DESKTOP_XDG[$d]};
 NoDisplay=true
 X-GNOME-Autostart-enabled=true
@@ -3427,6 +3789,10 @@ check_system() {
   (( FORCE )) && return 0
   if ! grep -qsx 'ID=artix' /etc/os-release; then
     echo "error: this is meant for Artix Linux (use --force to run anyway)" >&2
+    return 1
+  fi
+  if [[ -z $INIT ]]; then
+    echo "error: could not tell which init this system runs (dinit, OpenRC, runit or s6); set ARTIX_INIT to one of them" >&2
     return 1
   fi
   return 0

@@ -1,0 +1,6 @@
+# Mirrors used for builds and the test VM. The image's default list starts with
+# a mirror that has served an invalid certificate.
+Server = https://mirrors.rit.edu/artixlinux/$repo/os/$arch
+Server = https://ftp.crifo.org/artix/repos/$repo/os/$arch
+Server = https://ftp.sh.cvut.cz/artix-linux/$repo/os/$arch
+Server = https://artix.wheaton.edu/repos/$repo/os/$arch

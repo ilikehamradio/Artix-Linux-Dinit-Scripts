@@ -180,12 +180,12 @@ setup() { common_setup; }
   [ ! -L /etc/dinit.d/boot.d/dinit-user-spawn ]
 }
 
-@test "gdm_at_boot links gdm and drops the other display managers" {
+@test "dm_at_boot gdm links gdm and drops the other display managers" {
   touch /etc/dinit.d/gdm
   ln -s ../sddm /etc/dinit.d/boot.d/sddm
   ln -s ../greetd /etc/dinit.d/boot.d/greetd
   ln -s ../cosmic-greeter-daemon /etc/dinit.d/boot.d/cosmic-greeter-daemon
-  t gdm_at_boot
+  t dm_at_boot gdm
   [ "$(readlink /etc/dinit.d/boot.d/gdm)" = ../gdm ]
   [ ! -L /etc/dinit.d/boot.d/sddm ] && [ ! -L /etc/dinit.d/boot.d/greetd ] && [ ! -L /etc/dinit.d/boot.d/cosmic-greeter-daemon ]
 }

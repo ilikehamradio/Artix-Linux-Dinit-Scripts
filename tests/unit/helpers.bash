@@ -7,7 +7,7 @@
 TOOLBOX=${TOOLBOX:-/src/artix-toolbox.sh}
 
 # Paths tasks write outside $HOME; cleared before every test
-TOUCHED=(/etc/dinit.d /etc/pacman.conf /etc/dbus-1/session.d /etc/greetd /etc/pam.d/greetd /etc/pam.d/greetd.bak /etc/pam.d/kde /etc/profile.d/dbus-user-bus.sh
+TOUCHED=(/etc/dinit.d /etc/init.d /etc/runlevels /etc/runit /etc/s6 /etc/local.d /etc/xdg/autostart/session-audio.desktop /usr/local/lib/session-audio /var/log/cosmic-greeter-daemon.log /etc/pacman.conf /etc/dbus-1/session.d /etc/greetd /etc/pam.d/greetd /etc/pam.d/greetd.bak /etc/pam.d/kde /etc/profile.d/dbus-user-bus.sh
   /etc/profile.d/cosmic-session-log.sh /etc/sddm.conf.d /etc/paru.conf /etc/cups /etc/modules-load.d
   /usr/local/lib/backlight-state /usr/local/lib/numlock-on /usr/local/lib/wait-session-bus /usr/local/bin/arch-nspawn
   /usr/local/bin/nm-connection-editor /usr/local/bin/makechrootpkg /usr/local/bin/mkarchroot /usr/libexec/polkit-agent-helper-1
@@ -43,6 +43,8 @@ common_setup() {
 
   # shellcheck source=/dev/null
   source "$TOOLBOX"
+  # The container runs no init; tests pick one with use_init (default dinit)
+  INIT=dinit
   NOTES_FILE=$BATS_TEST_TMPDIR/notes
   : > "$NOTES_FILE"
 
@@ -132,7 +134,7 @@ dinitctl() {
 }
 
 for _cmd in flatpak usermod groupadd curl git paru makepkg modprobe lsmod chronyc nmcli xdg-mime \
-            xdg-settings kwriteconfig6 kreadconfig6 qdbus6 gsettings dconf rustup pkill gtk-update-icon-cache \
+            ufw xdg-settings kwriteconfig6 kreadconfig6 qdbus6 gsettings dconf rustup pkill gtk-update-icon-cache \
             update-desktop-database setleds glib-compile-schemas plasma-apply-lookandfeel plasma-apply-colorscheme plasma-apply-cursortheme plasma-apply-desktoptheme plasma-apply-wallpaperimage dbus-update-activation-environment just vercmp; do
   eval "$_cmd() { log_call \"$_cmd \$*\"; return 0; }"
 done
@@ -166,3 +168,49 @@ flatpak() {
 }
 # Network is off in the unit tests
 curl() { log_call "curl $*"; return 1; }
+
+# --- The other inits ---------------------------------------------------------
+# use_init openrc|runit|s6 : the layout that init's base install has, and the
+# toolbox told to use it. Nothing is "running": the live-system paths
+# (/run/runit/service, /run/s6-rc) are absent unless a test sets RUNIT_LIVE.
+use_init() {
+  INIT=$1
+  runit_live() { [[ -n ${RUNIT_LIVE:-} ]]; }
+  case $1 in
+    openrc) mkdir -p /etc/init.d /etc/runlevels/default /etc/runlevels/boot ;;
+    runit)  mkdir -p /etc/runit/sv /etc/runit/runsvdir/default /etc/local.d ;;
+    s6)     mkdir -p /etc/s6/sv; : > /etc/s6/enabled ;;
+  esac
+}
+# svc_installed NAME... : a service as that init's package would install it
+svc_installed() {
+  local s
+  for s; do
+    case $INIT in
+      dinit)  touch "/etc/dinit.d/$s" ;;
+      openrc) touch "/etc/init.d/$s" ;;
+      runit)  mkdir -p "/etc/runit/sv/$s"; touch "/etc/runit/sv/$s/run" ;;
+      s6)     mkdir -p "/etc/s6/sv/$s-srv"; echo longrun > "/etc/s6/sv/$s-srv/type" ;;
+    esac
+  done
+}
+
+rc-update() {
+  log_call "rc-update $*"
+  case $1 in
+    add) [[ -e /etc/init.d/$2 ]] || return 1; ln -sfn "/etc/init.d/$2" "/etc/runlevels/$3/$2" ;;
+    del) [[ -e /etc/init.d/$2 && -L /etc/runlevels/$3/$2 ]] || return 1; unlink "/etc/runlevels/$3/$2" ;;
+  esac
+}
+rc-service() { log_call "rc-service $*"; [[ $2 == status ]] && return "${FAKE_STARTED:-1}"; return 0; }
+sv() { log_call "sv $*"; return 0; }
+# s6-frontend: the enabled set is a file of names
+s6() {
+  log_call "s6 $*"
+  case "$1 $2" in
+    "set enable")  [[ -d /etc/s6/sv/$3 || -d /etc/s6/sv/$3-srv ]] || return 1; echo "$3" >> /etc/s6/enabled ;;
+    "set disable") sed -i "/^$3\$/d" /etc/s6/enabled ;;
+    "set status")  if grep -qx "$3" /etc/s6/enabled; then echo "$3/active"; else echo "$3/usable"; fi ;;
+  esac
+  return 0
+}

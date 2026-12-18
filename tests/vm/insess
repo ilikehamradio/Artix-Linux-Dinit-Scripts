@@ -1,0 +1,12 @@
+#!/bin/bash
+# Run a command as a user *inside* their graphical session (same cgroup, login
+# session and environment), the way a terminal opened there would.
+#   INSESS_PROC=plasmashell insess <command...>
+u=${INSESS_USER:-tester}
+P=$(pgrep -u "$u" -x "${INSESS_PROC:-gnome-shell}" | head -1)
+[ -n "$P" ] || { echo "no session process for $u" >&2; exit 1; }
+CG=$(sed -n 's|^0::||p' "/proc/$P/cgroup")
+echo $$ > "/sys/fs/cgroup$CG/cgroup.procs" 2>/dev/null
+mapfile -d '' E < "/proc/$P/environ"
+cd "/home/$u" || exit 1
+exec setpriv --reuid "$u" --regid "$u" --init-groups env -i "${E[@]}" "$@"

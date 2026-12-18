@@ -296,7 +296,7 @@ queue_for() {
   [ "$FINISH_QUEUED" = gnome ]
   local entry=$HOME/.config/autostart/artix-toolbox-finish.desktop dir=$HOME/.local/state/artix-toolbox/finish
   grep -qx 'OnlyShowIn=GNOME;' "$entry"
-  grep -qx "Exec=\"$dir/launch\"" "$entry"
+  grep -qx "Exec=$dir/launch" "$entry"
   [ -x "$dir/artix-toolbox.sh" ] && [ -x "$dir/finish" ] && [ -x "$dir/launch" ]
   grep -qF -- "--desktop gnome --only gnome_remove_others,gnome_look --yes" "$dir/finish"
   bash -n "$dir/finish" && sh -n "$dir/launch"
