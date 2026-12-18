@@ -26,10 +26,10 @@ setup() { common_setup; }
   done
 }
 
-@test "every task is on by default, bar the fallbacks" {
+@test "every task is on by default, bar the fallback and the password copy" {
   local id
   for id in "${TASK_IDS[@]}"; do
-    [[ $id == gnome_greeter_greetd ]] && { [ "${TASK_DEFAULT[$id]}" = off ]; continue; }
+    [[ $id == gnome_greeter_greetd || $id == *_secrets ]] && { [ "${TASK_DEFAULT[$id]}" = off ]; continue; }
     [ "${TASK_DEFAULT[$id]}" = on ]
   done
 }

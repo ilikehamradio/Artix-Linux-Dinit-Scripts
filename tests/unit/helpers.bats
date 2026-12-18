@@ -380,3 +380,27 @@ password   optional     pam_gnome_keyring.so'
   t backup_config pre-test
   [ -d "$HOME/.config.pre-test" ]
 }
+
+@test "pkg_install tries once more when a cached package failed its checksum" {
+  real_pacman=$(declare -f pacman)
+  eval "${real_pacman/pacman ()/pacman_fake ()}"
+  CORRUPT=1
+  pacman() {
+    if [[ $1 == -S ]] && (( CORRUPT )); then
+      log_call "pacman $*"; CORRUPT=0
+      echo ":: File /var/cache/pacman/pkg/x-1-1-x86_64.pkg.tar.zst is corrupted (invalid or corrupted package (checksum))." >&2
+      return 1
+    fi
+    pacman_fake "$@"
+  }
+  t pkg_install foo
+  [ "$(grep -c 'pacman -S --needed --noconfirm foo' "$STUB_LOG")" = 2 ]
+  have_pkg foo
+}
+
+@test "pkg_install doesn't retry an ordinary failure" {
+  FAKE_FAIL_INSTALL=1
+  run pkg_install foo
+  [ "$status" -ne 0 ]
+  [ "$(grep -c 'pacman -S --needed --noconfirm foo' "$STUB_LOG")" = 1 ]
+}

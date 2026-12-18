@@ -57,6 +57,13 @@ Without the menus:
 ./artix-toolbox.sh --desktop gnome --extensions appindicator,caffeine,vitals --yes
 ```
 
+Saved passwords: GNOME and COSMIC keep them in gnome-keyring, Plasma in
+KWallet. A move to or from Plasma can copy them across (`--with
+plasma_secrets`, `gnome_secrets` or `cosmic_secrets`, or tick the task in
+the menu; off by default). The old store is never changed; browsers keep
+their own key under a different name in each store, so they may still ask
+you to sign in once more.
+
 `--help` has the full list of options.
 
 ## Init systems
@@ -107,6 +114,9 @@ pseudo-terminal). Needs Docker.
 VM booted on that init: the service tasks, then Plasma, COSMIC, GNOME and back
 to Plasma, logging in through each login screen. Needs Docker, QEMU and KVM;
 nothing on the host is changed.
+
+`tests/vm/secrets.sh <init>` checks the saved-password copy both ways, and
+`tests/vm/greetd-gnome.sh <init>` GNOME with the greetd + regreet login screen.
 
 Unofficial: not affiliated with the Artix Linux project.
 

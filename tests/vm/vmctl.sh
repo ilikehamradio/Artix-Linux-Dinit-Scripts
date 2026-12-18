@@ -15,10 +15,10 @@ start)
   [ -f "$V/run-$I.qcow2" ] || qemu-img create -q -f qcow2 -b "base-$init.qcow2" -F qcow2 "$V/run-$I.qcow2"
   if [ -w /dev/kvm ]; then accel=(-enable-kvm -cpu host); else accel=(-accel tcg,thread=multi -cpu max); echo "vmctl: no KVM, using slow emulation" >&2; fi
   : > "$V/audio-$I.wav"
-  qemu-system-x86_64 -name "artix-toolbox-test-$I" "${accel[@]}" -smp "${LAB_CPUS:-4}" -m "${LAB_MEM:-3G}" \
+  nice -n 19 ionice -c3 qemu-system-x86_64 -name "artix-toolbox-test-$I" "${accel[@]}" -smp "${LAB_CPUS:-4}" -m "${LAB_MEM:-3G}" \
     -kernel "$V/vmlinuz-$init" -initrd "$V/initramfs-$init.img" \
     -append "root=/dev/vda rw console=tty0 console=ttyS0 loglevel=4" \
-    -drive file="$V/run-$I.qcow2",if=virtio,format=qcow2,cache=unsafe,throttling.bps-write=26214400 \
+    -drive file="$V/run-$I.qcow2",if=virtio,format=qcow2,cache=unsafe,throttling.bps-write=209715200 \
     -device virtio-vga -display none \
     -device intel-hda -device hda-output,audiodev=snd -audiodev wav,id=snd,path="$V/audio-$I.wav" \
     -device qemu-xhci,id=xhci \

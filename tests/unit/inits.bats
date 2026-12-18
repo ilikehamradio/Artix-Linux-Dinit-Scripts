@@ -250,3 +250,93 @@ no_dinit() {
   grep -q 'ollama serve' "$HOME/.config/autostart/ollama.desktop"
   [ ! -e "$HOME/.config/dinit.d/ollama" ]
 }
+
+# --- saved passwords: gnome-keyring <-> KWallet -------------------------------
+secrets_env() {
+  export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+  SECRETS_TRANSFER=$HOME/.local/state/artix-toolbox/secrets-transfer.json
+  installed python-secretstorage
+  OWNER=$1
+  secrets_owner() { echo "$OWNER"; }
+  secrets_helper() {
+    log_call "secrets_helper $1"
+    case $1 in
+      export) echo secret > "$2"; echo "${EXPORTED:-3} 0" ;;
+      import) echo "${IMPORTED:-3 0}"; return "${IMPORT_RC:-0}" ;;
+    esac
+  }
+}
+
+@test "the secrets tasks are off by default and --with adds one" {
+  [ "${TASK_DEFAULT[plasma_secrets]}" = off ]
+  [ "${TASK_DEFAULT[gnome_secrets]}" = off ]
+  [ "${TASK_DEFAULT[cosmic_secrets]}" = off ]
+  DESKTOP=plasma NO_GENERAL=1 WITH=plasma_secrets
+  select_from_args
+  [ -n "${SELECTED[plasma_secrets]:-}" ]
+  [ -n "${SELECTED[plasma_sddm]:-}" ]
+}
+
+@test "migrate_secrets copies out in the old desktop and waits for the new one" {
+  secrets_env gnome-keyring
+  XDG_CURRENT_DESKTOP=GNOME
+  run migrate_secrets gnome-keyring kwallet plasma
+  [ "$status" -eq 3 ]
+  [ -e "$SECRETS_TRANSFER" ]
+  [[ $output == *"copied 3 saved passwords out of gnome-keyring"* ]]
+  # a second run before the move still waits, and keeps the copy
+  run migrate_secrets gnome-keyring kwallet plasma
+  [ "$status" -eq 3 ]
+  [ -e "$SECRETS_TRANSFER" ]
+}
+
+@test "migrate_secrets does nothing when the old store isn't the one in use, or is empty" {
+  secrets_env kwallet
+  XDG_CURRENT_DESKTOP=KDE
+  run migrate_secrets gnome-keyring kwallet plasma
+  [ "$status" -eq 0 ]
+  [ ! -e "$SECRETS_TRANSFER" ]
+  secrets_env gnome-keyring
+  XDG_CURRENT_DESKTOP=GNOME EXPORTED=0
+  run migrate_secrets gnome-keyring kwallet plasma
+  [ "$status" -eq 0 ]
+  [ ! -e "$SECRETS_TRANSFER" ]
+}
+
+@test "migrate_secrets copies in on the new desktop and wipes the copy" {
+  secrets_env kwallet
+  XDG_CURRENT_DESKTOP=KDE
+  mkdir -p "${SECRETS_TRANSFER%/*}"; echo secret > "$SECRETS_TRANSFER"
+  run migrate_secrets gnome-keyring kwallet plasma
+  [ "$status" -eq 0 ]
+  [ ! -e "$SECRETS_TRANSFER" ]
+  [[ $output == *"copied 3 saved passwords into KWallet"* ]]
+}
+
+@test "migrate_secrets wipes the copy and says the originals are safe when the copy in fails" {
+  secrets_env kwallet
+  XDG_CURRENT_DESKTOP=KDE IMPORTED="1 2" IMPORT_RC=4
+  mkdir -p "${SECRETS_TRANSFER%/*}"; echo secret > "$SECRETS_TRANSFER"
+  run migrate_secrets gnome-keyring kwallet plasma
+  [ "$status" -eq 1 ]
+  [ ! -e "$SECRETS_TRANSFER" ]
+  [[ $output == *"Nothing is lost"* ]]
+  # the new store not answering: same outcome, nothing imported
+  secrets_env ""
+  : > "$STUB_LOG"
+  echo secret > "$SECRETS_TRANSFER"
+  run migrate_secrets gnome-keyring kwallet plasma
+  [ "$status" -eq 1 ]
+  [ ! -e "$SECRETS_TRANSFER" ]
+  if grep -q "secrets_helper import" "$STUB_LOG"; then false; fi
+}
+
+@test "remove_kde keeps the wallet's own files" {
+  mkdir -p "$HOME/.local/share/kwalletd" "$HOME/.local/share/konsole"
+  touch "$HOME/.local/share/kwalletd/kdewallet.kwl"
+  installed plasma-workspace
+  FAKE_GROUP[plasma]="plasma-workspace"
+  t remove_kde pre-test
+  [ -e "$HOME/.local/share/kwalletd/kdewallet.kwl" ]
+  [ ! -e "$HOME/.local/share/konsole" ]
+}

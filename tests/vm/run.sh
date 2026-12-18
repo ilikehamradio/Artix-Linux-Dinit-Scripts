@@ -77,9 +77,9 @@ switch)
   vm ssh "chmod 755 /home/tester/artix-toolbox.sh"
   if [ -n "$from" ]; then
     # inside the running desktop, as a terminal there would
-    flock .vm/install.lock ./vmctl.sh ssh "INSESS_PROC=$(session_proc "$from") insess env TERM=dumb ./artix-toolbox.sh --desktop $d --no-general $skip --yes" > "$log" 2>&1
+    ./vmctl.sh ssh "INSESS_PROC=$(session_proc "$from") insess env TERM=dumb ./artix-toolbox.sh --desktop $d --no-general $skip ${TB_EXTRA:-} --yes" > "$log" 2>&1
   else
-    flock .vm/install.lock ./vmctl.sh ssh "su - tester -c 'TERM=dumb ./artix-toolbox.sh --desktop $d --no-general $skip --yes'" > "$log" 2>&1
+    ./vmctl.sh ssh "su - tester -c 'TERM=dumb ./artix-toolbox.sh --desktop $d --no-general $skip ${TB_EXTRA:-} --yes'" > "$log" 2>&1
   fi
   rc=$?
   ok "$d: toolbox run exits cleanly (log $log)" test $rc = 0

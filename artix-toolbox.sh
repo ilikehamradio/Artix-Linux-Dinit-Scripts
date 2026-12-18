@@ -45,7 +45,26 @@ pkg_install() {
   # pacman -T exits 127 when something is missing: not an error here (and
   # mustn't trip set -e in the build steps that use this)
   missing=$(pacman -T "$@" 2>/dev/null) || true
-  [[ -z $missing ]] || sudo pacman -S --needed --noconfirm $missing
+  [[ -z $missing ]] || pacman_get $missing
+}
+
+# pacman -S --needed --noconfirm, once more when a cached package failed its
+# checksum: a repo that rebuilt a package without a new version leaves the old
+# file in pacman's cache, which pacman then rejects (and deletes, so the second
+# try downloads the new one).
+pacman_get() {
+  local out rc=0
+  out=$(mktemp)
+  # shellcheck disable=SC2024 # the copy of the output is the user's own file
+  sudo pacman -S --needed --noconfirm "$@" > >(tee "$out") 2>&1 || rc=$?
+  wait $! 2>/dev/null || true
+  if (( rc )) && grep -q 'is corrupted (invalid or corrupted package' "$out"; then
+    echo "a cached package was out of date; downloading it again"
+    rc=0
+    sudo pacman -S --needed --noconfirm "$@" || rc=$?
+  fi
+  rm -f "$out"
+  return $rc
 }
 
 # True when every named package is installed
@@ -929,8 +948,10 @@ remove_kde() {
     akonadi akonadi_*rc akonadi-firstrunrc bluedevilglobalrc emaildefaults kalendaracrc katemetainfos KDE \
     kdeglobals.bak* kmail2rc kmailsearchindexingrc korganizerrc merkurorc krdcrc okular-generator-popplerrc plasma-nm \
     powerdevil.notifyrc powerdevilrc qt5ct session gtkrc gtkrc-2.0 xsettingsd)
+  # kwalletd is not in this list: the wallet with the saved passwords stays,
+  # like gnome-keyring's files do
   (cd ~/.local/share && rm -rf baloo dolphin gwenview kactivitymanagerd kate kded6 kio klipper knewstuff3 \
-    konsole krunnerstaterc kwalletd okular plasma plasma-systemmonitor sddm \
+    konsole krunnerstaterc okular plasma plasma-systemmonitor sddm \
     akonadi akonadi_* ark color-schemes contacts kmail2 krdc kscreen kwin kwrite local-mail \
     user-places.xbel.bak user-places.xbel.tbcache)
   rm -rf ~/.cache/{akonadi_*,kcmshell6,KDE,kmail2,org.kde.*,plasma.emojier,qtshadercache-*} \
@@ -1241,6 +1262,175 @@ note() { [[ -n ${NOTES_FILE:-} ]] && printf '%s\n' "$*" >> "$NOTES_FILE"; echo "
 # log) and return 3, which the summary shows as waiting for the next run.
 # Use as: defer "reason"; return
 defer() { echo "LATER: $*"; return 3; }
+
+# --- Saved passwords: gnome-keyring <-> KWallet -------------------------------
+# GNOME and COSMIC keep saved passwords in gnome-keyring, Plasma in KWallet.
+# Both answer the Secret Service API on the session bus, so a move to or from
+# Plasma can carry them over without touching either store's files: read them
+# from the old store while still in the old desktop, write them into the new
+# store at the first login to the new desktop. In between (there is a reboot)
+# they wait in a file only the user can read, which is wiped whether the copy
+# works or not. The old store's files are never changed or deleted.
+SECRETS_TRANSFER=${XDG_STATE_HOME:-$HOME/.local/state}/artix-toolbox/secrets-transfer.json
+declare -gA SECRETS_NAME=([gnome-keyring]="gnome-keyring" [kwallet]="KWallet")
+declare -gA SECRETS_FILES=([gnome-keyring]="$HOME/.local/share/keyrings" [kwallet]="$HOME/.local/share/kwalletd")
+
+# Which store answers org.freedesktop.secrets: gnome-keyring, kwallet, or
+# nothing. Asking starts the store the session is set up for.
+secrets_owner() {
+  local pid
+  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] || return 0
+  dbus-send --session --dest=org.freedesktop.secrets --print-reply /org/freedesktop/secrets \
+    org.freedesktop.DBus.Peer.Ping &>/dev/null || true
+  pid=$(dbus-send --session --dest=org.freedesktop.DBus --print-reply=literal /org/freedesktop/DBus \
+    org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.secrets 2>/dev/null | awk '{print $2}')
+  [[ -n $pid ]] || return 0
+  case $(ps -o comm= -p "$pid" 2>/dev/null) in
+    gnome-keyring*) echo gnome-keyring ;;
+    ksecretd*|kwalletd*) echo kwallet ;;
+  esac
+  return 0
+}
+
+secrets_wipe() {
+  [[ -e $SECRETS_TRANSFER ]] || return 0
+  shred -u "$SECRETS_TRANSFER" 2>/dev/null || rm -f "$SECRETS_TRANSFER"
+}
+
+# secrets_helper export FILE: every item of every unlocked collection -> FILE
+#   (mode 600); prints "COPIED SKIPPED".
+# secrets_helper import FILE: FILE -> the default collection; prints
+#   "COPIED FAILED"; exits 3 when the store stays locked, 4 when items failed.
+secrets_helper() {
+  python3 - "$@" <<'PY'
+import base64, json, os, sys
+import secretstorage
+
+cmd, path = sys.argv[1], sys.argv[2]
+conn = secretstorage.dbus_init()
+
+def unlocked(col):
+    if col.is_locked():
+        try:
+            col.unlock()
+        except Exception:
+            pass
+    return not col.is_locked()
+
+if cmd == "export":
+    items, skipped = [], 0
+    for col in secretstorage.get_all_collections(conn):
+        if col.collection_path.endswith("/session"):
+            continue
+        if not unlocked(col):
+            skipped += len(list(col.get_all_items()))
+            continue
+        for it in col.get_all_items():
+            try:
+                items.append({
+                    "label": it.get_label(),
+                    "attributes": dict(it.get_attributes()),
+                    "secret": base64.b64encode(it.get_secret()).decode(),
+                    "content_type": it.get_secret_content_type(),
+                })
+            except Exception:
+                skipped += 1
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(items, f)
+    print(len(items), skipped)
+elif cmd == "import":
+    with open(path) as f:
+        items = json.load(f)
+    col = secretstorage.get_default_collection(conn)
+    if not unlocked(col):
+        sys.exit(3)
+    done = failed = 0
+    for e in items:
+        try:
+            col.create_item(e["label"], e["attributes"], base64.b64decode(e["secret"]),
+                            replace=bool(e["attributes"]),
+                            content_type=e.get("content_type") or "text/plain")
+            done += 1
+        except Exception:
+            failed += 1
+    print(done, failed)
+    sys.exit(4 if failed else 0)
+PY
+}
+
+# migrate_secrets FROM TO DESKTOP: FROM and TO are gnome-keyring or kwallet,
+# DESKTOP the one being moved to. Run twice: in the old desktop it copies out
+# and waits; in the new one it copies in.
+migrate_secrets() {
+  local from=$1 to=$2 desktop=$3 f=$SECRETS_TRANSFER owner out n=0 bad=0 rc=0
+  owner=$(secrets_owner)
+  if [[ ! -e $f ]]; then
+    if [[ $(current_desktop) == "$desktop" ]]; then
+      echo "already on the new desktop with nothing copied out of ${SECRETS_NAME[$from]}; nothing to do"
+      return 0
+    fi
+    if [[ $owner != "$from" ]]; then
+      echo "${SECRETS_NAME[$from]} is not the password store in use here; nothing to copy"
+      return 0
+    fi
+    if ! have_pkg python-secretstorage; then
+      pkg_install python-secretstorage || return 1
+      mkdir -p "${f%/*}" && : > "$f.pkg"
+    fi
+    mkdir -p "${f%/*}"
+    if ! out=$(secrets_helper export "$f"); then
+      secrets_wipe
+      echo "ERROR: could not read the saved passwords from ${SECRETS_NAME[$from]}; nothing was copied (they are untouched)." >&2
+      return 1
+    fi
+    read -r n bad <<<"$out"
+    (( bad )) && echo "warning: $bad saved passwords are in a locked part of ${SECRETS_NAME[$from]} and were left out" >&2
+    if (( ! n )); then
+      secrets_wipe
+      echo "${SECRETS_NAME[$from]} holds no saved passwords; nothing to copy"
+      return 0
+    fi
+    echo "copied $n saved passwords out of ${SECRETS_NAME[$from]}"
+    defer "they go into ${SECRETS_NAME[$to]} at the first login to the new desktop"; return
+  fi
+  if [[ $(current_desktop) != "$desktop" ]]; then
+    defer "the saved passwords go into ${SECRETS_NAME[$to]} at the first login to the new desktop"; return
+  fi
+  # The old store's service can still hold the bus name after its package went
+  if [[ $owner == "$from" ]]; then
+    case $from in
+      gnome-keyring) have_pkg gnome-keyring || pkill -x -u "$USER" gnome-keyring-d ;;
+      kwallet) have_pkg kwallet || pkill -x -u "$USER" ksecretd ;;
+    esac
+    sleep 2
+    owner=$(secrets_owner)
+  fi
+  if [[ $owner == "$to" ]]; then
+    out=$(secrets_helper import "$f") || rc=$?
+    read -r n bad <<<"${out:-0 0}"
+  else
+    rc=5
+  fi
+  secrets_wipe
+  if [[ -e $f.pkg ]]; then
+    rm -f "$f.pkg"
+    sudo pacman -Rns --noconfirm python-secretstorage &>/dev/null || true
+  fi
+  if (( rc == 0 )); then
+    echo "copied $n saved passwords into ${SECRETS_NAME[$to]}"
+    note "Your saved passwords were copied into ${SECRETS_NAME[$to]}. Browsers keep their own key under a different name in each store, so they may still ask you to sign in once more."
+    return 0
+  fi
+  case $rc in
+    3) echo "ERROR: ${SECRETS_NAME[$to]} stayed locked, so nothing was copied in." >&2 ;;
+    4) echo "ERROR: $bad of $((n + bad)) saved passwords could not be written into ${SECRETS_NAME[$to]}." >&2 ;;
+    5) echo "ERROR: ${SECRETS_NAME[$to]} is not answering as the password store in this session, so nothing was copied in." >&2 ;;
+    *) echo "ERROR: copying the saved passwords into ${SECRETS_NAME[$to]} failed." >&2 ;;
+  esac
+  note "Not all saved passwords reached ${SECRETS_NAME[$to]}. Nothing is lost: the originals are still in ${SECRETS_FILES[$from]} (${SECRETS_NAME[$from]}'s own files, untouched). The copy made for the move was deleted."
+  return 1
+}
 
 # =============================================================================
 # Task registry. Tasks run in the order they're registered here, which is the
@@ -2791,6 +2981,9 @@ EOF
   return 0
 }
 
+task plasma_secrets plasma "Saved passwords: gnome-keyring -> KWallet (browsers may ask again)" off
+task_plasma_secrets() { migrate_secrets gnome-keyring kwallet plasma; }
+
 task plasma_defaults plasma "Default apps: Dolphin, Gwenview, Okular, Ark, Kate, your browser"
 task_plasma_defaults() {
   # A switch from another desktop starts from KDE's own defaults; after that
@@ -3033,6 +3226,9 @@ task_cosmic_remove_others() {
   return $rc
 }
 
+task cosmic_secrets cosmic "Saved passwords: KWallet -> gnome-keyring (browsers may ask again)" off
+task_cosmic_secrets() { migrate_secrets kwallet gnome-keyring cosmic; }
+
 task gnome_remove_others gnome "Remove KDE Plasma and COSMIC with all their apps, and SnapPea"
 task_gnome_remove_others() {
   # Only from outside both (log into GNOME first)
@@ -3059,6 +3255,9 @@ task_gnome_remove_others() {
   fi
   return $rc
 }
+
+task gnome_secrets gnome "Saved passwords: KWallet -> gnome-keyring (browsers may ask again)" off
+task_gnome_secrets() { migrate_secrets kwallet gnome-keyring gnome; }
 
 # Default apps every GTK desktop here shares (LibreOffice, Brave, File Roller, VLC)
 common_defaults() {
@@ -3206,6 +3405,7 @@ ASSUME_YES=0
 LIST_ONLY=0
 ONLY=
 SKIP=
+WITH=
 EXTENSIONS=
 NO_GENERAL=0
 FORCE=0
@@ -3275,6 +3475,10 @@ select_from_args() {
     (( NO_GENERAL )) || select_defaults general
     [[ -n $DESKTOP ]] && select_defaults "$DESKTOP"
   fi
+  for id in ${WITH//,/ }; do
+    is_task "$id" || { echo "error: unknown task '$id' (see --list)" >&2; return 1; }
+    SELECTED[$id]=1
+  done
   for id in ${SKIP//,/ }; do
     is_task "$id" || { echo "error: unknown task '$id' (see --list)" >&2; return 1; }
     unset "SELECTED[$id]"
@@ -3765,6 +3969,7 @@ With no options, opens the menus.
   --desktop NAME   migrate to NAME: cosmic, plasma or gnome (its tasks, all on)
   --only IDS       run just these tasks (comma-separated ids, see --list)
   --skip IDS       leave these tasks out
+  --with IDS       add these tasks to the selection (the ones off by default)
   --no-general     leave out the general tasks
   --extensions IDS GNOME extensions to install (see --list; "none" for none;
                    default: the ones marked *)
@@ -3806,6 +4011,8 @@ parse_args() {
       --only=*) ONLY=${1#*=} ;;
       --skip) SKIP=${2:-}; shift ;;
       --skip=*) SKIP=${1#*=} ;;
+      --with) WITH=${2:-}; shift ;;
+      --with=*) WITH=${1#*=} ;;
       --extensions) EXTENSIONS=${2:-}; shift ;;
       --extensions=*) EXTENSIONS=${1#*=} ;;
       --no-general) NO_GENERAL=1 ;;
