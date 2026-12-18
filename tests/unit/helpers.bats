@@ -374,3 +374,9 @@ password   optional     pam_gnome_keyring.so'
   t mime_fresh gnome
   ! grep -q Evince "$HOME/.config/mimeapps.list"
 }
+
+@test "backup_config works for an account that has no ~/.config yet" {
+  rm -rf "$HOME/.config"
+  t backup_config pre-test
+  [ -d "$HOME/.config.pre-test" ]
+}

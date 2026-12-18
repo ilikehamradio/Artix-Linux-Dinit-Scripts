@@ -553,7 +553,7 @@ remove_set() {
 in_desktop() { [[ "${XDG_CURRENT_DESKTOP:-}" == *"$1"* ]]; }
 
 # Back up ~/.config once, before a new desktop writes its own settings
-backup_config() { [[ -d ~/.config.$1 ]] || cp -a ~/.config ~/.config."$1"; }
+backup_config() { mkdir -p ~/.config; [[ -d ~/.config.$1 ]] || cp -a ~/.config ~/.config."$1"; }
 
 # An init's display manager service packages conflict with one another (s6's
 # don't), so the old one has to go before the new one can install. A failed
